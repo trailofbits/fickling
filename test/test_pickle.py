@@ -8,7 +8,7 @@ from tempfile import NamedTemporaryFile
 from unittest import TestCase
 
 from fickling import fickle as fpickle
-from fickling.analysis import check_safety
+from fickling.analysis import Severity, check_safety
 from fickling.cli import main
 from fickling.fickle import Interpreter, Pickled, StackedPickle
 
@@ -85,6 +85,79 @@ class TestInterpreter(TestCase):
     @correctness_test(b"abcdefg")
     def test_bytes(self):
         pass
+
+    def test_bytearray8_round_trip(self):
+        for size in (0, 256, 65536):
+            with self.subTest(size=size):
+                value = bytearray(range(256)) * (size // 256)
+                original = dumps([value, value, value.copy()], protocol=5)
+                pickled = Pickled.load(original)
+                self.assertEqual(pickled.dumps(), original)
+                self.assertEqual(check_safety(pickled).severity, Severity.LIKELY_SAFE)
+                self.assertFalse(pickled.has_import)
+                self.assertFalse(pickled.has_call)
+
+                first, shared, separate = get_result(pickled)
+                self.assertIsInstance(first, bytearray)
+                self.assertEqual(first, value)
+                self.assertIs(first, shared)
+                first.append(42)
+                self.assertEqual(separate, value)
+
+    def test_bytearray8_memo_after_setitem(self):
+        pickled = Pickled(
+            [
+                fpickle.Proto.create(5),
+                fpickle.ByteArray8(b"abc"),
+                fpickle.Memoize(),
+                fpickle.BinInt1(0),
+                fpickle.BinInt1(ord("A")),
+                fpickle.SetItem(),
+                fpickle.Pop(),
+                fpickle.BinGet(0),
+                fpickle.Stop(),
+            ]
+        )
+        result = get_result(Pickled.load(pickled.dumps()))
+        self.assertIsInstance(result, bytearray)
+        self.assertEqual(result, bytearray(b"Abc"))
+
+    def test_bytearray8_encoding(self):
+        value = bytearray(b"123")
+        pickled = Pickled([fpickle.Proto.create(5), fpickle.Stop()])
+        pickled.insert_python_obj(1, value)
+        self.assertIsInstance(pickled[1], fpickle.ByteArray8)
+        value.clear()
+        encoded = pickle.BYTEARRAY8 + (3).to_bytes(8, "little") + b"123"
+        self.assertEqual(pickled[1].data, encoded)
+        for load in (loads, pickle._loads):
+            result = load(pickled.dumps())
+            self.assertIsInstance(result, bytearray)
+            self.assertEqual(result, b"123")
+
+    def test_bytearray8_preserves_real_calls(self):
+        pickled = Pickled(
+            [
+                fpickle.Proto.create(5),
+                fpickle.ByteArray8(b"unused"),
+                fpickle.Pop(),
+                fpickle.Global.create("builtins", "bytearray"),
+                fpickle.EmptyTuple(),
+                fpickle.Reduce(),
+                fpickle.Stop(),
+            ]
+        )
+        self.assertEqual([unparse(call.func) for call in pickled.properties.calls], ["bytearray"])
+        self.assertNotIn(
+            "UnusedVariables", [r.analysis_name for r in check_safety(pickled).results]
+        )
+
+    def test_bytearray8_truncated_payload(self):
+        pickled = Pickled([fpickle.Proto.create(5), fpickle.ByteArray8(b"abc"), fpickle.Stop()])
+        truncated = pickled.dumps()[:-2]
+        with self.assertRaises(fpickle.PickleDecodeError):
+            Pickled.load(truncated)
+        self.assertTrue(Pickled.load(truncated, fail_on_decode_error=False).has_invalid_opcode)
 
     def test_call(self):
         pickled = Pickled(

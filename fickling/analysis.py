@@ -530,6 +530,8 @@ class UnusedVariables(Analysis):
             # Malformed pickle or resource exhaustion - dedicated analyses will report this
             return
         for varname, asmt in unused.items():
+            if asmt.value in interpreter.literal_nodes:
+                continue
             shortened = context.shorten_code(asmt.value)
             yield AnalysisResult(
                 Severity.SUSPICIOUS,

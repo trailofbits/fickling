@@ -775,13 +775,14 @@ class StackSliceOpcode(Opcode):
 
 
 class ASTProperties(ast.NodeVisitor):
-    def __init__(self):
+    def __init__(self, literal_nodes: Iterable[ast.AST] = ()):
         self.imports: list[ast.Import | ast.ImportFrom] = []
         self.dotted_globals: list[ast.ImportFrom] = []
         self.calls: list[ast.Call] = []
         self.non_setstate_calls: list[ast.Call] = []
         self.likely_safe_imports: set[str] = set()
-        self._visited: set[int] = set()  # Track visited nodes by id to detect cycles
+        # A literal opcode can need a constructor in Python source without calling one in pickle.
+        self._visited = {id(node) for node in literal_nodes}
 
     def visit(self, node: ast.AST) -> Any:
         """Override visit to detect and skip cycles in the AST.
@@ -878,6 +879,7 @@ class Pickled(OpcodeSequence):
         self._ast: ast.Module | None = None
         self._properties: ASTProperties | None = None
         self._global_origins: dict[expr, tuple[str, str]] = {}
+        self._literal_nodes: set[ast.AST] = set()
         # Whether the pickled sequence was interrupted because of
         # an invalid opcode
         self._has_invalid_opcode: bool = has_invalid_opcode
@@ -901,7 +903,7 @@ class Pickled(OpcodeSequence):
         self._properties = None
 
     def _is_constant_type(self, obj: Any) -> bool:
-        return isinstance(obj, int | float | str | bytes)
+        return isinstance(obj, int | float | str | bytes | bytearray)
 
     def _encode_python_obj(self, obj: Any) -> List[Opcode]:
         """Create an opcode sequence that builds an arbitrary python object on the top of the
@@ -1399,8 +1401,9 @@ class Pickled(OpcodeSequence):
     @property
     def properties(self) -> ASTProperties:
         if self._properties is None:
-            self._properties = ASTProperties()
-            self._properties.visit(self.ast)
+            module = self.ast
+            self._properties = ASTProperties(self._literal_nodes)
+            self._properties.visit(module)
         return self._properties
 
     def global_origin(self, node: expr) -> tuple[str, str] | None:
@@ -1470,6 +1473,7 @@ on the Pickled object instead"""
             try:
                 interpreter = Interpreter(self)
                 self._global_origins = interpreter.global_origins
+                self._literal_nodes = interpreter.literal_nodes
                 self._ast = interpreter.to_ast()
                 self._has_cycles = interpreter._has_cycle
             except InterpretationError as e:
@@ -1577,6 +1581,7 @@ class Interpreter:
         self.pickled: Pickled = pickled
         self.memory: dict[int, ast.expr] = {}
         self.global_origins: dict[expr, tuple[str, str]] = {}
+        self.literal_nodes: set[ast.AST] = set()
         self.stack: Stack[ast.expr | MarkObject] = Stack()
         self.module_body: ModuleBody = ModuleBody(self)
         self.result_variable: str = result_variable
@@ -2505,6 +2510,38 @@ class BinBytes8(BinBytes):
     name = "BINBYTES8"
     priority = BinBytes.priority + 1
     length_bytes = 8
+
+
+class ByteArray8(DynamicLength, ConstantOpcode):
+    name = "BYTEARRAY8"
+    length_bytes = 8
+    priority = BinInt1.priority  # INT also accepts buffers containing decimal digits.
+
+    def __init__(self, argument: bytes | bytearray, *args, **kwargs):
+        if not isinstance(argument, bytes | bytearray):
+            raise ValueError("BYTEARRAY8 requires a bytes or bytearray payload")
+        # Snapshot mutable input so interpretation and serialization use the same bytes.
+        super().__init__(bytes(argument), *args, **kwargs)
+
+    @classmethod
+    def validate(cls, obj):
+        if not isinstance(obj, bytearray):
+            raise ValueError("BYTEARRAY8 requires a bytearray")
+        return obj
+
+    def encode_body(self) -> bytes:
+        return self.arg
+
+    def run(self, interpreter: Interpreter):
+        # Bind the builtin locally so a pickle global named bytearray cannot shadow it.
+        alias = f"_bytearray{interpreter.next_variable_id}"
+        binding = ast.ImportFrom("builtins", [ast.alias("bytearray", alias)], 0)
+        interpreter.module_body.append(binding)
+        value = ast.Call(ast.Name(alias, ast.Load()), [ast.Constant(self.encode_body())], [])
+        interpreter.literal_nodes.update((binding, value))
+        # Memo reads must refer to the same mutable object.
+        name = interpreter.new_variable(value)
+        interpreter.stack.append(ast.Name(name, ast.Load()))
 
 
 class Long1(ConstantInt):
