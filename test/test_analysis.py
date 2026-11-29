@@ -6,6 +6,7 @@ from unittest import TestCase
 import fickling.fickle as op
 from fickling.analysis import Severity, check_safety
 from fickling.fickle import Pickled
+from test._helpers import stack_global_reference
 
 
 class TestAnalysis(TestCase):
@@ -79,15 +80,7 @@ class TestAnalysis(TestCase):
             ("itertools", "starmap"),
         ):
             with self.subTest(module=module):
-                pickled = Pickled(
-                    [
-                        op.Proto.create(4),
-                        op.ShortBinUnicode(module),
-                        op.ShortBinUnicode(name),
-                        op.StackGlobal(),
-                        op.Stop(),
-                    ]
-                )
+                pickled = stack_global_reference(module, name)
                 self.assertEqual(check_safety(pickled).severity, Severity.LIKELY_SAFE)
 
     # EXT opcodes generate ast.Import nodes, which have no module attribute.

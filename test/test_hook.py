@@ -13,17 +13,7 @@ import numpy
 import fickling
 from fickling import hook
 from fickling.exception import UnsafeFileError
-
-
-# Simple payload for tests
-class Payload:
-    def __init__(self):
-        self.a = 1
-
-    def __reduce__(self):
-        import os
-
-        return (os.system, ("echo 'I should have been stopped by the hook'",))
+from test._helpers import blocked_pickle, pickle_loaders
 
 
 class TestHook(unittest.TestCase):
@@ -42,34 +32,15 @@ class TestHook(unittest.TestCase):
         self.assertEqual(loaded_data, test_list)
 
     def test_unsafe_pickle(self):
-        # Create "unsafe" pickle bytes
-        payload = Payload()
-        data = pickle.dumps(payload)
-
-        try:
-            numpy.load(io.BytesIO(data), allow_pickle=True)
-        except UnpicklingError as e:
-            if isinstance(e.__cause__, UnsafeFileError):
-                pass
-            else:
-                self.fail(e)
+        with self.assertRaises(UnpicklingError) as caught:
+            numpy.load(io.BytesIO(blocked_pickle()), allow_pickle=True)
+        self.assertIsInstance(caught.exception.__cause__, UnsafeFileError)
 
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-wccx-j62j-r448
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-fphw-536r-4p88
     def test_run_hook_covers_all_entry_points(self):
-        data = pickle.dumps(Payload())
-        cases = {
-            "pickle.load": lambda: pickle.load(io.BytesIO(data)),
-            "pickle.loads": lambda: pickle.loads(data),
-            "pickle.Unpickler": lambda: pickle.Unpickler(io.BytesIO(data)).load(),
-            "pickle._load": lambda: pickle._load(io.BytesIO(data)),
-            "pickle._loads": lambda: pickle._loads(data),
-            "pickle._Unpickler": lambda: pickle._Unpickler(io.BytesIO(data)).load(),
-            "_pickle.load": lambda: _pickle.load(io.BytesIO(data)),
-            "_pickle.loads": lambda: _pickle.loads(data),
-            "_pickle.Unpickler": lambda: _pickle.Unpickler(io.BytesIO(data)).load(),
-        }
-        for name, call in cases.items():
+        data = blocked_pickle()
+        for name, call in pickle_loaders(data).items():
             with (
                 self.subTest(entry_point=name),
                 self.assertRaises(UnsafeFileError, msg=f"{name} was not intercepted"),
@@ -86,9 +57,8 @@ class TestStaleReferenceWarning(unittest.TestCase):
         # Order matters: the consumer resolves its names before the hook is installed, and it
         # lives in sys.modules like any real dependency would.
         self.consumer = types.ModuleType(_CONSUMER_NAME)
-        self.consumer.Unpickler = pickle.Unpickler
-        self.consumer.load = pickle.load
-        self.consumer.loads = pickle.loads
+        for name in ("Unpickler", "load", "loads"):
+            setattr(self.consumer, name, getattr(pickle, name))
         self.modules = {_CONSUMER_NAME: self.consumer, "pickle": pickle, "_pickle": _pickle}
         self.enterContext(patch.object(hook, "sys", types.SimpleNamespace(modules=self.modules)))
         self.addCleanup(hook.remove_hook)
@@ -128,8 +98,8 @@ class TestStaleReferenceWarning(unittest.TestCase):
         # pickle._load/_loads resolve _Unpickler from pickle's globals when called, so a stale
         # reference to one still reaches the patched unpickler.
         indirect = types.ModuleType(_INDIRECT_CONSUMER_NAME)
-        indirect._load = pickle._load
-        indirect._loads = pickle._loads
+        for name in ("_load", "_loads"):
+            setattr(indirect, name, getattr(pickle, name))
         self.modules[_INDIRECT_CONSUMER_NAME] = indirect
 
         with self.assertWarns(hook.StalePickleReferenceWarning) as caught:
@@ -138,7 +108,7 @@ class TestStaleReferenceWarning(unittest.TestCase):
 
         # ...and the reference really is still safe to call.
         with self.assertRaises(UnsafeFileError):
-            indirect._load(io.BytesIO(pickle.dumps(Payload())))
+            indirect._load(io.BytesIO(blocked_pickle()))
 
     def test_warning_as_error_preserves_active_hook(self):
         hook.activate_safe_ml_environment()

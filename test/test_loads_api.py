@@ -1,20 +1,10 @@
-import os
 import pickle
 import unittest
 
 import fickling
 from fickling.analysis import Severity
 from fickling.exception import UnsafeFileError
-
-
-class Payload:
-    """Malicious payload for testing"""
-
-    def __init__(self):
-        self.a = 1
-
-    def __reduce__(self):
-        return (os.system, ("echo 'malicious code'",))
+from test._helpers import blocked_pickle
 
 
 class TestLoadsAPI(unittest.TestCase):
@@ -41,14 +31,8 @@ class TestLoadsAPI(unittest.TestCase):
 
     def test_loads_unsafe_data(self):
         """Test that fickling.loads() rejects unsafe pickle data"""
-        payload = Payload()
-
-        # Create unsafe pickle bytes
-        data = pickle.dumps(payload)
-
-        # Should raise UnsafeFileError
         with self.assertRaises(UnsafeFileError):
-            fickling.loads(data)
+            fickling.loads(blocked_pickle())
 
     def test_loads_matches_pickle_signature(self):
         """Test that fickling.loads() accepts the same arguments as pickle.loads()"""
@@ -64,11 +48,7 @@ class TestLoadsAPI(unittest.TestCase):
 
     def test_loads_with_custom_severity(self):
         """Test that fickling.loads() respects custom severity levels"""
-        payload = Payload()
-
-        data = pickle.dumps(payload)
-
         loaded_data = fickling.loads(
-            data, max_acceptable_severity=Severity.LIKELY_OVERTLY_MALICIOUS
+            blocked_pickle(), max_acceptable_severity=Severity.LIKELY_OVERTLY_MALICIOUS
         )
         self.assertEqual(loaded_data, 0)
