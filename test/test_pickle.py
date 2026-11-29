@@ -80,6 +80,15 @@ class TestInterpreter(TestCase):
     def test_dicts(self):
         pass
 
+    def test_dict_with_multiple_setitems_batches(self):
+        # Three batches exercise both the first update and a subsequent update.
+        value = {(i,): str(i) for i in range(2001)}
+        # Constructing the final value also takes two batches.
+        value[(2000,)] = dict.fromkeys(range(1001))
+        pickled = Pickled.load(dumps(value, protocol=4))
+        self.assertEqual(check_safety(pickled).severity, Severity.LIKELY_SAFE)
+        self.assertEqual(get_result(pickled), value)
+
     @correctness_test("abcdefg")
     def test_strings(self):
         pass
