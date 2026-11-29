@@ -9,6 +9,11 @@ from fickling.fickle import Pickled
 
 
 class TestAnalysis(TestCase):
+    def test_suspicious_text_in_literal_data(self):
+        data = [{"__reduce__": "import os"}]
+        pickled = Pickled.load(pickle.dumps(data, protocol=4))
+        self.assertEqual(check_safety(pickled).severity, Severity.LIKELY_SAFE)
+
     def test_starmap_callback(self):
         pickled = Pickled(
             [
