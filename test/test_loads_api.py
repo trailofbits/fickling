@@ -33,6 +33,12 @@ class TestLoadsAPI(unittest.TestCase):
         # Assert that the loaded data matches the original
         self.assertEqual(loaded_data, test_list)
 
+    def test_loads_protocol5_bytearray(self):
+        value = bytearray(b"abc")
+        loaded = fickling.loads(pickle.dumps(value, protocol=5))
+        self.assertIsInstance(loaded, bytearray)
+        self.assertEqual(loaded, value)
+
     def test_loads_unsafe_data(self):
         """Test that fickling.loads() rejects unsafe pickle data"""
         payload = Payload()
