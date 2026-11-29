@@ -1591,6 +1591,8 @@ class Interpreter:
         self.global_origins: dict[expr, tuple[str, str]] = {}
         self.literal_nodes: set[ast.AST] = set()
         self.bytearray_refs: set[ast.Name] = set()
+        self.literal_key_dicts: set[ast.Name] = set()
+        self.dict_keys_checked_through = 0
         self.stack: Stack[ast.expr | MarkObject] = Stack()
         self.module_body: ModuleBody = ModuleBody(self)
         self.result_variable: str = result_variable
@@ -1722,6 +1724,18 @@ class Interpreter:
 
     def is_bytearray(self, target: ast.expr | MarkObject) -> TypeGuard[ast.Name]:
         return isinstance(target, ast.Name) and target in self.bytearray_refs
+
+    def forget_possibly_modified_dicts(self) -> None:
+        # A user-defined operation may have inserted a key with custom equality.
+        # Compiler-generated literal construction leaves existing dictionaries alone.
+        if self.literal_key_dicts:
+            for i in range(self.dict_keys_checked_through, len(self.module_body)):
+                stmt = self.module_body[i]
+                value = stmt.value if isinstance(stmt, (ast.Assign, ast.Expr)) else stmt
+                if value not in self.literal_nodes:
+                    self.literal_key_dicts.clear()
+                    break
+        self.dict_keys_checked_through = len(self.module_body)
 
     def mutate_bytearray(self, target: ast.Name, method: str, operands: list[ast.expr]) -> None:
         literal_ints = all(
@@ -2308,6 +2322,21 @@ class Get(Opcode):
 class SetItems(StackSliceOpcode):
     name = "SETITEMS"
 
+    @staticmethod
+    def has_literal_keys(keys: Iterable[ast.expr | None]) -> bool:
+        pending = list(keys)
+        seen: set[ast.Tuple] = set()
+        while pending:
+            key = pending.pop()
+            if isinstance(key, ast.Constant):
+                continue
+            if not isinstance(key, ast.Tuple):
+                return False
+            if key not in seen:
+                seen.add(key)
+                pending.extend(key.elts)
+        return True
+
     def run(self, interpreter: Interpreter, stack_slice: list[ast.expr]):
         target = interpreter.stack.pop()
         if interpreter.is_bytearray(target):
@@ -2332,18 +2361,23 @@ class SetItems(StackSliceOpcode):
             # the dict is empty, so add a new one
             interpreter.stack.append(ast.Dict(keys=update_dict_keys, values=update_dict_values))
         else:
+            interpreter.forget_possibly_modified_dicts()
+            literal_dict = (
+                isinstance(target, ast.Dict) and self.has_literal_keys(target.keys)
+            ) or target in interpreter.literal_key_dicts
             dict_name = interpreter.new_variable(target)
+            ref = ast.Name(dict_name, ast.Load())
             update_dict = ast.Dict(keys=update_dict_keys, values=update_dict_values)
-            interpreter.module_body.append(
-                ast.Expr(
-                    ast.Call(
-                        ast.Attribute(ast.Name(dict_name, ast.Load()), "update"),
-                        [update_dict],
-                        [],
-                    )
+            if literal_dict and self.has_literal_keys(update_dict_keys):
+                interpreter.module_body.append(
+                    ast.AugAssign(ast.Name(dict_name, ast.Store()), ast.BitOr(), update_dict)
                 )
-            )
-            interpreter.stack.append(ast.Name(dict_name, ast.Load()))
+                interpreter.literal_key_dicts.add(ref)
+                interpreter.dict_keys_checked_through = len(interpreter.module_body)
+            else:
+                call = ast.Call(ast.Attribute(ref, "update", ast.Load()), [update_dict], [])
+                interpreter.module_body.append(ast.Expr(call))
+            interpreter.stack.append(ref)
 
 
 class SetItem(Opcode):
