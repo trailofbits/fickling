@@ -1,6 +1,7 @@
 import ast
 import pickle
 from ast import unparse
+from collections import OrderedDict
 from contextlib import redirect_stdout
 from functools import wraps
 from pathlib import Path
@@ -105,6 +106,21 @@ class TestInterpreter(TestCase):
         pickled = Pickled.load(dumps(value, protocol=4))
         self.assertEqual(check_safety(pickled).severity, Severity.LIKELY_SAFE)
         self.assertEqual(get_result(pickled), value)
+
+    def test_populated_ordered_dict_round_trip(self):
+        items = [("second", 2), ("first", 1)]
+        pickled = Pickled.load(dumps(OrderedDict(items), protocol=4))
+        result = get_result(pickled)
+        self.assertIsInstance(result, OrderedDict)
+        self.assertEqual(list(result.items()), items)
+
+        methods = [
+            call.func.attr
+            for call in pickled.properties.calls
+            if isinstance(call.func, ast.Attribute)
+        ]
+        self.assertIn("update", methods)
+        self.assertLess(check_safety(pickled).severity, Severity.LIKELY_OVERTLY_MALICIOUS)
 
     @correctness_test("abcdefg")
     def test_strings(self):
@@ -550,7 +566,6 @@ class TestInterpreter(TestCase):
         """Test EXT1 opcode (1-byte extension code)."""
         import copyreg
         import io
-        from collections import OrderedDict
 
         # Register extension for test
         copyreg.add_extension("collections", "OrderedDict", 42)
