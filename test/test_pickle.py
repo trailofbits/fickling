@@ -76,6 +76,14 @@ class TestInterpreter(TestCase):
     def test_tuples(self):
         pass
 
+    def test_set_round_trip(self):
+        value = {1, 2, 3}
+        pickled = Pickled.load(dumps(value, protocol=4))
+        self.assertEqual(check_safety(pickled).severity, Severity.LIKELY_SAFE)
+        result = get_result(pickled)
+        self.assertIsInstance(result, set)
+        self.assertEqual(result, value)
+
     def test_frozenset_round_trip(self):
         value = frozenset({1, (2, 3), frozenset()})
         pickled = Pickled.load(dumps(value, protocol=4))
