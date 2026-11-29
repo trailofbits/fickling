@@ -85,7 +85,15 @@ class TestBypasses(TestCase):
             ]
         )
 
-        self.assertGreater(check_safety(opcodes).severity, Severity.LIKELY_SAFE)
+        result = check_safety(opcodes)
+        self.assertGreater(result.severity, Severity.LIKELY_SAFE)
+        unsafe_imports = {
+            finding.trigger
+            for finding in result.results
+            if finding.analysis_name == "UnsafeImports"
+        }
+        self.assertIn("from marshal import loads", unsafe_imports)
+        self.assertIn("from types import FunctionType", unsafe_imports)
 
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-wfq2-52f7-7qvj
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-q5qq-mvfm-j35x
