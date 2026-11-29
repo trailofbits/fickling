@@ -1,3 +1,4 @@
+import ast
 import pickle
 from ast import unparse
 from contextlib import redirect_stdout
@@ -7,6 +8,7 @@ from pickle import dumps, loads
 from tempfile import NamedTemporaryFile
 from unittest import TestCase
 
+import fickling
 from fickling import fickle as fpickle
 from fickling.analysis import Severity, check_safety
 from fickling.cli import main
@@ -104,23 +106,108 @@ class TestInterpreter(TestCase):
                 first.append(42)
                 self.assertEqual(separate, value)
 
-    def test_bytearray8_memo_after_setitem(self):
-        pickled = Pickled(
+    def test_bytearray8_mutations_through_memo(self):
+        data = Pickled(
             [
                 fpickle.Proto.create(5),
-                fpickle.ByteArray8(b"abc"),
+                fpickle.ByteArray8(b"ab"),
                 fpickle.Memoize(),
+                fpickle.BinGet(0),
                 fpickle.BinInt1(0),
                 fpickle.BinInt1(ord("A")),
                 fpickle.SetItem(),
-                fpickle.Pop(),
-                fpickle.BinGet(0),
+                fpickle.BinInt1(0),
+                fpickle.Append(),
+                fpickle.Mark(),
+                fpickle.BinInt1(255),
+                fpickle.BinInt1(ord("B")),
+                fpickle.Appends(),
+                fpickle.Mark(),
+                fpickle.BinInt(-1),
+                fpickle.BinInt1(ord("C")),
+                fpickle.BinInt1(1),
+                fpickle.BinInt1(ord("X")),
+                fpickle.BinInt1(1),
+                fpickle.BinInt1(ord("Y")),
+                fpickle.SetItems(),
+                fpickle.Mark(),
+                fpickle.SetItems(),
+                fpickle.Mark(),
+                fpickle.Appends(),
+                fpickle.TupleTwo(),
+                fpickle.Stop(),
+            ]
+        ).dumps()
+        pickled = Pickled.load(data)
+        self.assertEqual(check_safety(pickled).severity, Severity.LIKELY_SAFE)
+        for result in (get_result(pickled), loads(data), pickle._loads(data), fickling.loads(data)):
+            first, shared = result
+            self.assertIs(first, shared)
+            self.assertIsInstance(first, bytearray)
+            self.assertEqual(first, b"AY\x00\xffC")
+
+    def test_bytearray8_mutations_with_computed_operand(self):
+        for opcode, prefix, method in (
+            (fpickle.Append(), [], "extend"),
+            (fpickle.Appends(), [fpickle.Mark()], "extend"),
+            (fpickle.SetItem(), [fpickle.BinInt1(0)], "__setitem__"),
+            (fpickle.SetItems(), [fpickle.Mark(), fpickle.BinInt1(0)], "__setitem__"),
+        ):
+            with self.subTest(opcode=opcode.name):
+                pickled = Pickled(
+                    [
+                        fpickle.Proto.create(5),
+                        fpickle.ByteArray8(b"a"),
+                        *prefix,
+                        fpickle.Global.create("builtins", "int"),
+                        fpickle.EmptyTuple(),
+                        fpickle.Reduce(),
+                        opcode,
+                        fpickle.Stop(),
+                    ]
+                )
+                self.assertEqual(get_result(pickled), loads(pickled.dumps()))
+                self.assertGreater(check_safety(pickled).severity, Severity.LIKELY_SAFE)
+                methods = [
+                    call.func.attr
+                    for call in pickled.properties.calls
+                    if isinstance(call.func, ast.Attribute)
+                ]
+                self.assertEqual(methods, [method])
+
+    def test_bytearray8_setitems_resizes_before_next_write(self):
+        data = Pickled(
+            [
+                fpickle.Proto.create(5),
+                fpickle.ByteArray8(b"abc"),
+                fpickle.Mark(),
+                fpickle.Global.create("builtins", "slice"),
+                fpickle.BinInt1(1),
+                fpickle.BinInt1(2),
+                fpickle.TupleTwo(),
+                fpickle.Reduce(),
+                fpickle.ShortBinBytes(b"XY"),
+                fpickle.BinInt1(3),
+                fpickle.BinInt1(ord("Z")),
+                fpickle.SetItems(),
+                fpickle.Stop(),
+            ]
+        ).dumps()
+        for result in (get_result(Pickled.load(data)), loads(data), pickle._loads(data)):
+            self.assertEqual(result, bytearray(b"aXYZ"))
+
+    def test_bytearray8_setitems_requires_pairs(self):
+        pickled = Pickled(
+            [
+                fpickle.ByteArray8(b"a"),
+                fpickle.Mark(),
+                fpickle.BinInt1(0),
+                fpickle.SetItems(),
                 fpickle.Stop(),
             ]
         )
-        result = get_result(Pickled.load(pickled.dumps()))
-        self.assertIsInstance(result, bytearray)
-        self.assertEqual(result, bytearray(b"Abc"))
+        with self.assertRaises(fpickle.InterpretationError):
+            Interpreter(pickled).to_ast()
 
     def test_bytearray8_encoding(self):
         value = bytearray(b"123")

@@ -19,6 +19,7 @@ from typing import (
     ClassVar,
     Generic,
     Self,
+    TypeGuard,
     TypeVar,
     overload,
 )
@@ -781,7 +782,7 @@ class ASTProperties(ast.NodeVisitor):
         self.calls: list[ast.Call] = []
         self.non_setstate_calls: list[ast.Call] = []
         self.likely_safe_imports: set[str] = set()
-        # A literal opcode can need a constructor in Python source without calling one in pickle.
+        # Skip generated imports and calls for literal construction and integer-only mutations.
         self._visited = {id(node) for node in literal_nodes}
 
     def visit(self, node: ast.AST) -> Any:
@@ -1582,6 +1583,7 @@ class Interpreter:
         self.memory: dict[int, ast.expr] = {}
         self.global_origins: dict[expr, tuple[str, str]] = {}
         self.literal_nodes: set[ast.AST] = set()
+        self.bytearray_refs: set[ast.Name] = set()
         self.stack: Stack[ast.expr | MarkObject] = Stack()
         self.module_body: ModuleBody = ModuleBody(self)
         self.result_variable: str = result_variable
@@ -1710,6 +1712,24 @@ class Interpreter:
             self._var_counter += 1
         self.module_body.append(ast.Assign([ast.Name(name, ast.Store())], value))
         return name
+
+    def is_bytearray(self, target: ast.expr | MarkObject) -> TypeGuard[ast.Name]:
+        return isinstance(target, ast.Name) and target in self.bytearray_refs
+
+    def mutate_bytearray(self, target: ast.Name, method: str, operands: list[ast.expr]) -> None:
+        literal_ints = all(
+            isinstance(item, ast.Constant) and isinstance(item.value, int) for item in operands
+        )
+        if method == "__setitem__" and literal_ints:
+            key, value = operands
+            self.module_body.append(ast.Assign([ast.Subscript(target, key, ast.Store())], value))
+            return
+        args = [ast.List(operands, ast.Load())] if method == "extend" else operands
+        call = ast.Call(ast.Attribute(target, method, ast.Load()), args, [])
+        # A computed operand can run user code during index conversion.
+        if literal_ints:
+            self.literal_nodes.add(call)
+        self.module_body.append(ast.Expr(call))
 
     @staticmethod
     def interpret(pickled: Pickled) -> ast.Module:
@@ -2282,23 +2302,30 @@ class SetItems(StackSliceOpcode):
     name = "SETITEMS"
 
     def run(self, interpreter: Interpreter, stack_slice: list[ast.expr]):
-        pydict = interpreter.stack.pop()
+        target = interpreter.stack.pop()
+        if interpreter.is_bytearray(target):
+            if len(stack_slice) % 2:
+                raise InterpretationError("SETITEMS requires key/value pairs")
+            for i in range(0, len(stack_slice), 2):
+                interpreter.mutate_bytearray(target, "__setitem__", stack_slice[i : i + 2])
+            interpreter.stack.append(target)
+            return
         update_dict_keys = []
         update_dict_values = []
         for key, value in zip(stack_slice[::2], stack_slice[1::2], strict=False):
             # Check for cyclic references
-            if key is pydict:
+            if key is target:
                 raise InterpretationError("Dict cannot use itself as key (unhashable type)")
-            if value is pydict:
+            if value is target:
                 value = ast.Set(elts=[ast.Constant(value=...)])
                 interpreter._has_cycle = True
             update_dict_keys.append(key)
             update_dict_values.append(value)
-        if isinstance(pydict, ast.Dict) and not pydict.keys:
+        if isinstance(target, ast.Dict) and not target.keys:
             # the dict is empty, so add a new one
             interpreter.stack.append(ast.Dict(keys=update_dict_keys, values=update_dict_values))
         else:
-            dict_name = interpreter.new_variable(pydict)
+            dict_name = interpreter.new_variable(target)
             update_dict = ast.Dict(keys=update_dict_keys, values=update_dict_values)
             interpreter.module_body.append(
                 ast.Expr(
@@ -2318,18 +2345,22 @@ class SetItem(Opcode):
     def run(self, interpreter: Interpreter):
         value = interpreter.stack.pop()
         key = interpreter.stack.pop()
-        pydict = interpreter.stack.pop()
+        target = interpreter.stack.pop()
+        if interpreter.is_bytearray(target):
+            interpreter.mutate_bytearray(target, "__setitem__", [key, value])
+            interpreter.stack.append(target)
+            return
         # Check for cyclic references
-        if key is pydict:
+        if key is target:
             raise InterpretationError("Dict cannot use itself as key (unhashable type)")
-        if value is pydict:
+        if value is target:
             value = ast.Set(elts=[ast.Constant(value=...)])
             interpreter._has_cycle = True
-        if isinstance(pydict, ast.Dict) and not pydict.keys:
+        if isinstance(target, ast.Dict) and not target.keys:
             # the dict is empty, so add a new one
             interpreter.stack.append(ast.Dict(keys=[key], values=[value]))
         else:
-            dict_name = interpreter.new_variable(pydict)
+            dict_name = interpreter.new_variable(target)
             assignment = ast.Assign(
                 [ast.Subscript(ast.Name(dict_name, ast.Load()), key, ast.Store())],
                 value,
@@ -2418,6 +2449,9 @@ class Append(Opcode):
                 value = ast.List(elts=[ast.Constant(value=...)], ctx=ast.Load())
                 interpreter._has_cycle = True
             list_obj.elts.append(value)
+        elif interpreter.is_bytearray(list_obj):
+            # CPython's C unpickler uses extend([value]) even for a single APPEND.
+            interpreter.mutate_bytearray(list_obj, "extend", [value])
         else:
             raise InterpretationError(
                 f"Expected a list on the stack, but instead found {list_obj!r}"
@@ -2435,6 +2469,8 @@ class Appends(StackSliceOpcode):
                     stack_slice[i] = ast.List(elts=[ast.Constant(value=...)], ctx=ast.Load())
                     interpreter._has_cycle = True
             list_obj.elts.extend(stack_slice)
+        elif interpreter.is_bytearray(list_obj):
+            interpreter.mutate_bytearray(list_obj, "extend", stack_slice)
         else:
             raise InterpretationError(
                 f"Expected a list on the stack, but instead found {list_obj!r}"
@@ -2540,8 +2576,9 @@ class ByteArray8(DynamicLength, ConstantOpcode):
         value = ast.Call(ast.Name(alias, ast.Load()), [ast.Constant(self.encode_body())], [])
         interpreter.literal_nodes.update((binding, value))
         # Memo reads must refer to the same mutable object.
-        name = interpreter.new_variable(value)
-        interpreter.stack.append(ast.Name(name, ast.Load()))
+        ref = ast.Name(interpreter.new_variable(value), ast.Load())
+        interpreter.bytearray_refs.add(ref)
+        interpreter.stack.append(ref)
 
 
 class Long1(ConstantInt):
