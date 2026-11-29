@@ -1,18 +1,10 @@
-import _pickle
-import io
 import pickle
 import unittest
 
 import fickling
-import fickling.hook as hook
+from fickling import hook
 from fickling.exception import UnsafeFileError
-
-
-class Payload:
-    def __reduce__(self):
-        import os
-
-        return (os.system, ("echo 'I should have been stopped'",))
+from test._helpers import blocked_pickle, pickle_loaders
 
 
 class TestContextManager(unittest.TestCase):
@@ -28,23 +20,14 @@ class TestContextManager(unittest.TestCase):
                 self.assertIs(getattr(module, attr), original)
 
     def test_all_entry_points_hooked(self):
-        data = pickle.dumps(Payload())
+        data = blocked_pickle()
         with fickling.check_safety():
-            cases = {
-                "pickle.load": lambda: pickle.load(io.BytesIO(data)),
-                "pickle.loads": lambda: pickle.loads(data),
-                "pickle.Unpickler": lambda: pickle.Unpickler(io.BytesIO(data)).load(),
-                "pickle._load": lambda: pickle._load(io.BytesIO(data)),
-                "pickle._loads": lambda: pickle._loads(data),
-                "pickle._Unpickler": lambda: pickle._Unpickler(io.BytesIO(data)).load(),
-                "_pickle.load": lambda: _pickle.load(io.BytesIO(data)),
-                "_pickle.loads": lambda: _pickle.loads(data),
-                "_pickle.Unpickler": lambda: _pickle.Unpickler(io.BytesIO(data)).load(),
-            }
-            for name, call in cases.items():
-                with self.subTest(entry_point=name):
-                    with self.assertRaises(UnsafeFileError, msg=f"{name} was not intercepted"):
-                        call()
+            for name, call in pickle_loaders(data).items():
+                with (
+                    self.subTest(entry_point=name),
+                    self.assertRaises(UnsafeFileError, msg=f"{name} was not intercepted"),
+                ):
+                    call()
 
     def test_all_entry_points_restored(self):
         with fickling.check_safety():
@@ -52,9 +35,8 @@ class TestContextManager(unittest.TestCase):
         self.assert_entry_points_restored()
 
     def test_entry_points_restored_on_exception(self):
-        with self.assertRaises(UnsafeFileError):
-            with fickling.check_safety():
-                pickle.loads(pickle.dumps(Payload()))
+        with self.assertRaises(UnsafeFileError), fickling.check_safety():
+            pickle.loads(blocked_pickle())
         self.assert_entry_points_restored()
 
     def test_preexisting_hook_is_restored(self):

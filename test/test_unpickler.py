@@ -8,17 +8,7 @@ import torch
 from fickling import hook
 from fickling.exception import UnsafeFileError
 from fickling.ml import FicklingMLUnpickler
-
-
-# Simple payload for tests
-class Payload:
-    def __init__(self):
-        self.a = 1
-
-    def __reduce__(self):
-        import os
-
-        return (os.system, ("echo 'I should have been stopped by the hook'",))
+from test._helpers import blocked_pickle
 
 
 class OuterPayload:
@@ -75,9 +65,9 @@ class TestUnpickler(unittest.TestCase):
     def setUp(self):
         # Create bad pickle bytes before hooking the pickle module because the
         # nested bad file uses the pickle functions.
-        self.simple_unsafe_bytes = pickle.dumps(Payload())
+        self.simple_unsafe_bytes = blocked_pickle()
 
-        inner = pickle.dumps(Payload())
+        inner = self.simple_unsafe_bytes
         self.nested_unsafe_bytes = pickle.dumps(OuterPayload(pickle.dumps(Bypass(inner))))
 
         inner = pickle.dumps(numpy.dtype(">i4"))

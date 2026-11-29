@@ -7,6 +7,7 @@ import fickling.fickle as op
 from fickling.analysis import Analyzer, Severity, UnsafeImportsML, check_safety
 from fickling.fickle import Pickled
 from fickling.ml import MLAllowlist
+from test._helpers import stack_global_call, stack_global_reference, triggers_for
 
 
 class TestBypasses(TestCase):
@@ -87,11 +88,7 @@ class TestBypasses(TestCase):
 
         result = check_safety(opcodes)
         self.assertGreater(result.severity, Severity.LIKELY_SAFE)
-        unsafe_imports = {
-            finding.trigger
-            for finding in result.results
-            if finding.analysis_name == "UnsafeImports"
-        }
+        unsafe_imports = triggers_for(result, "UnsafeImports")
         self.assertIn("from marshal import loads", unsafe_imports)
         self.assertIn("from types import FunctionType", unsafe_imports)
 
@@ -119,10 +116,7 @@ class TestBypasses(TestCase):
         )
         res = check_safety(pickled)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
-        self.assertEqual(
-            res.detailed_results()["AnalysisResult"].get("UnsafeImports"),
-            "from runpy import run_path",
-        )
+        self.assertIn("from runpy import run_path", triggers_for(res, "UnsafeImports"))
 
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-p523-jq9w-64x9
     def test_missing_cprofile(self):
@@ -147,10 +141,7 @@ class TestBypasses(TestCase):
         )
         res = check_safety(pickled)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
-        self.assertEqual(
-            res.detailed_results()["AnalysisResult"].get("UnsafeImports"),
-            "from cProfile import run",
-        )
+        self.assertIn("from cProfile import run", triggers_for(res, "UnsafeImports"))
 
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-q5qq-mvfm-j35x
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-5hvc-6wx8-mvv4
@@ -193,10 +184,7 @@ class TestBypasses(TestCase):
         )
         res = check_safety(pickled)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
-        self.assertEqual(
-            res.detailed_results()["AnalysisResult"].get("UnsafeImports"),
-            "from ctypes import CDLL",
-        )
+        self.assertIn("from ctypes import CDLL", triggers_for(res, "UnsafeImports"))
 
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-5hvc-6wx8-mvv4
     def test_missing_pydoc(self):
@@ -226,10 +214,7 @@ class TestBypasses(TestCase):
         )
         res = check_safety(pickled)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
-        self.assertEqual(
-            res.detailed_results()["AnalysisResult"].get("UnsafeImports"),
-            "from pydoc import locate",
-        )
+        self.assertIn("from pydoc import locate", triggers_for(res, "UnsafeImports"))
 
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-q5qq-mvfm-j35x
     def test_missing_importlib(self):
@@ -271,10 +256,7 @@ class TestBypasses(TestCase):
         )
         res = check_safety(pickled)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
-        self.assertEqual(
-            res.detailed_results()["AnalysisResult"].get("UnsafeImports"),
-            "from importlib import import_module",
-        )
+        self.assertIn("from importlib import import_module", triggers_for(res, "UnsafeImports"))
 
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-q5qq-mvfm-j35x
     def test_missing_code(self):
@@ -314,10 +296,7 @@ class TestBypasses(TestCase):
         )
         res = check_safety(pickled)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
-        self.assertEqual(
-            res.detailed_results()["AnalysisResult"].get("UnsafeImports"),
-            "from code import InteractiveInterpreter",
-        )
+        self.assertIn("from code import InteractiveInterpreter", triggers_for(res, "UnsafeImports"))
 
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-q5qq-mvfm-j35x
     def test_missing_multiprocessing(self):
@@ -352,9 +331,8 @@ class TestBypasses(TestCase):
         )
         res = check_safety(pickled)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
-        self.assertEqual(
-            res.detailed_results()["AnalysisResult"].get("UnsafeImports"),
-            "from multiprocessing.util import spawnv_passfds",
+        self.assertIn(
+            "from multiprocessing.util import spawnv_passfds", triggers_for(res, "UnsafeImports")
         )
 
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-h4rm-mm56-xf63
@@ -383,10 +361,7 @@ class TestBypasses(TestCase):
         )
         res = check_safety(pickled)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
-        self.assertEqual(
-            res.detailed_results()["AnalysisResult"].get("UnsafeImports"),
-            "from builtins import getattr",
-        )
+        self.assertIn("from builtins import getattr", triggers_for(res, "UnsafeImports"))
 
     def test_safe_builtins_not_flagged(self):
         """Safe builtins like len, dict should not be flagged as malicious."""
@@ -401,9 +376,8 @@ class TestBypasses(TestCase):
         )
         res = check_safety(pickled)
         # Should not have UnsafeImports or UnsafeImportsML result for safe builtins
-        detailed = res.detailed_results().get("AnalysisResult", {})
-        self.assertIsNone(detailed.get("UnsafeImports"))
-        self.assertIsNone(detailed.get("UnsafeImportsML"))
+        self.assertFalse(triggers_for(res, "UnsafeImports"))
+        self.assertFalse(triggers_for(res, "UnsafeImportsML"))
 
     def test_safe_builtin_dict_not_flagged(self):
         """Safe builtin dict() should not be flagged as malicious."""
@@ -416,9 +390,8 @@ class TestBypasses(TestCase):
             ]
         )
         res = check_safety(pickled)
-        detailed = res.detailed_results().get("AnalysisResult", {})
-        self.assertIsNone(detailed.get("UnsafeImports"))
-        self.assertIsNone(detailed.get("UnsafeImportsML"))
+        self.assertFalse(triggers_for(res, "UnsafeImports"))
+        self.assertFalse(triggers_for(res, "UnsafeImportsML"))
 
     def test_unsafe_builtins_still_flagged(self):
         """Dangerous builtins like getattr, __import__ must still be flagged."""
@@ -435,8 +408,7 @@ class TestBypasses(TestCase):
         res = check_safety(pickled)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
         # Caught by UnsafeImports (builtins are in fickle.py's UNSAFE_IMPORTS)
-        detailed = res.detailed_results().get("AnalysisResult", {})
-        self.assertIsNotNone(detailed.get("UnsafeImports"))
+        self.assertTrue(triggers_for(res, "UnsafeImports"))
 
     def test_unsafe_builtin_eval_still_flagged(self):
         """Dangerous builtin eval must still be flagged."""
@@ -452,8 +424,7 @@ class TestBypasses(TestCase):
         res = check_safety(pickled)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
         # Caught by UnsafeImports (builtins are in fickle.py's UNSAFE_IMPORTS)
-        detailed = res.detailed_results().get("AnalysisResult", {})
-        self.assertIsNotNone(detailed.get("UnsafeImports"))
+        self.assertTrue(triggers_for(res, "UnsafeImports"))
 
     # https://github.com/mmaitre314/picklescan/security/advisories/GHSA-955r-x9j8-7rhh
     def test_operator_methodcaller(self):
@@ -648,10 +619,7 @@ class TestBypasses(TestCase):
         )
         res = check_safety(pickled)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
-        self.assertEqual(
-            res.detailed_results()["AnalysisResult"].get("UnsafeImports"),
-            "from uuid import _get_command_stdout",
-        )
+        self.assertIn("from uuid import _get_command_stdout", triggers_for(res, "UnsafeImports"))
 
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-5hwf-rc88-82xm
     def test_missing_aix_support(self):
@@ -670,9 +638,8 @@ class TestBypasses(TestCase):
         )
         res = check_safety(pickled)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
-        self.assertEqual(
-            res.detailed_results()["AnalysisResult"].get("UnsafeImports"),
-            "from _aix_support import _read_cmd_output",
+        self.assertIn(
+            "from _aix_support import _read_cmd_output", triggers_for(res, "UnsafeImports")
         )
 
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-5hwf-rc88-82xm
@@ -692,51 +659,28 @@ class TestBypasses(TestCase):
         )
         res = check_safety(pickled)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
-        self.assertEqual(
-            res.detailed_results()["AnalysisResult"].get("UnsafeImports"),
-            "from _osx_support import _find_build_tool",
+        self.assertIn(
+            "from _osx_support import _find_build_tool", triggers_for(res, "UnsafeImports")
         )
 
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-5j3x-jp52-966f
     def test_dotted_attr_via_stdlib_module(self):
-        pickled = Pickled(
-            [
-                op.Proto.create(4),
-                op.ShortBinUnicode("pathlib"),
-                op.ShortBinUnicode("os.system"),
-                op.StackGlobal(),
-                op.EmptyTuple(),
-                op.Reduce(),
-                op.Stop(),
-            ]
-        )
+        pickled = stack_global_call("pathlib", "os.system")
         res = check_safety(pickled)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
-        self.assertEqual(
-            res.detailed_results()["AnalysisResult"].get("UnsafeImports"),
-            "from pathlib import os.system",
-        )
+        self.assertIn("from pathlib import os.system", triggers_for(res, "UnsafeImports"))
 
     # https://github.com/trailofbits/fickling/security/advisories/GHSA-cffv-grgg-g429
     def test_ml_allowlist_not_shadowed_by_unsafe_imports_ml(self):
         """MLAllowlist must flag imports outside ML_ALLOWLIST even when another
         analysis (UnsafeImportsML) has already iterated the same import.
         """
-        pickled = Pickled(
-            [
-                op.Proto.create(4),
-                op.ShortBinUnicode("ast"),
-                op.ShortBinUnicode("parse"),
-                op.StackGlobal(),
-                op.Stop(),
-            ]
-        )
+        pickled = stack_global_reference("ast", "parse")
         analyzer = Analyzer([UnsafeImportsML(), MLAllowlist()])
         res = check_safety(pickled, analyzer=analyzer)
         self.assertGreater(res.severity, Severity.LIKELY_SAFE)
-        detailed = res.detailed_results().get("AnalysisResult", {})
-        self.assertIsNotNone(
-            detailed.get("MLAllowlist"),
+        self.assertTrue(
+            triggers_for(res, "MLAllowlist"),
             "MLAllowlist did not produce a finding for `from ast import parse`",
         )
 
@@ -744,38 +688,14 @@ class TestBypasses(TestCase):
     def test_private_stdlib_interpreters_blocklisted(self):
         for module in ("_interpreters", "_xxsubinterpreters"):
             with self.subTest(module=module):
-                pickled = Pickled(
-                    [
-                        op.Proto.create(4),
-                        op.ShortBinUnicode(module),
-                        op.ShortBinUnicode("create"),
-                        op.StackGlobal(),
-                        op.EmptyTuple(),
-                        op.Reduce(),
-                        op.Stop(),
-                    ]
-                )
+                pickled = stack_global_call(module, "create")
                 res = check_safety(pickled)
-                self.assertEqual(
-                    res.detailed_results()["AnalysisResult"].get("UnsafeImports"),
-                    f"from {module} import create",
-                )
+                self.assertIn(f"from {module} import create", triggers_for(res, "UnsafeImports"))
                 self.assertGreaterEqual(res.severity, Severity.LIKELY_OVERTLY_MALICIOUS)
 
     # Known serialization helpers are exempt from the private-name rule. NumPy
     # emits `_codecs.encode(data, 'latin1')` when reconstructing older arrays.
     def test_private_stdlib_allowlist(self):
-        def import_global(module, name):
-            return Pickled(
-                [
-                    op.Proto.create(4),
-                    op.ShortBinUnicode(module),
-                    op.ShortBinUnicode(name),
-                    op.StackGlobal(),
-                    op.Stop(),
-                ]
-            )
-
         for module, name in (
             ("_codecs", "encode"),
             ("_io", "BytesIO"),
@@ -783,10 +703,8 @@ class TestBypasses(TestCase):
             ("__future__", "annotations"),
         ):
             with self.subTest(allowed=f"{module}.{name}"):
-                res = check_safety(import_global(module, name))
-                self.assertNotIn(
-                    "NonStandardImports", res.detailed_results().get("AnalysisResult", {})
-                )
+                res = check_safety(stack_global_reference(module, name))
+                self.assertFalse(triggers_for(res, "NonStandardImports"))
                 self.assertEqual(res.severity, Severity.LIKELY_SAFE)
 
         for module, name in (
@@ -796,18 +714,16 @@ class TestBypasses(TestCase):
             ("builtins", "__import__"),
         ):
             with self.subTest(blocked=f"{module}.{name}"):
-                res = check_safety(import_global(module, name))
-                self.assertEqual(
-                    res.detailed_results()["AnalysisResult"].get("NonStandardImports"),
-                    f"from {module} import {name}",
+                res = check_safety(stack_global_reference(module, name))
+                self.assertIn(
+                    f"from {module} import {name}", triggers_for(res, "NonStandardImports")
                 )
                 self.assertGreater(res.severity, Severity.LIKELY_SAFE)
 
         # Anti-widening: a dotted name under an allowlisted module is not allowlisted.
-        res = check_safety(import_global("__future__", "_ssl.RAND_bytes"))
-        self.assertEqual(
-            res.detailed_results()["AnalysisResult"].get("NonStandardImports"),
-            "from __future__ import _ssl.RAND_bytes",
+        res = check_safety(stack_global_reference("__future__", "_ssl.RAND_bytes"))
+        self.assertIn(
+            "from __future__ import _ssl.RAND_bytes", triggers_for(res, "NonStandardImports")
         )
         self.assertGreaterEqual(res.severity, Severity.LIKELY_UNSAFE)
 
@@ -941,22 +857,8 @@ class TestUnsafeModuleCoverage(TestCase):
 
 
 class TestStdlibGadgetCoverage(TestCase):
-    @staticmethod
-    def stack_global_call(module: str, name: str) -> Pickled:
-        return Pickled(
-            [
-                op.Proto.create(4),
-                op.ShortBinUnicode(module),
-                op.ShortBinUnicode(name),
-                op.StackGlobal(),
-                op.EmptyTuple(),
-                op.Reduce(),
-                op.Stop(),
-            ]
-        )
-
     def test_dotted_qualname_is_blocked(self):
-        pickled = self.stack_global_call("pathlib", "Path.write_text")
+        pickled = stack_global_call("pathlib", "Path.write_text")
         self.assertNotIn("Path.write_text", pickled.properties.likely_safe_imports)
         self.assertGreaterEqual(check_safety(pickled).severity, Severity.LIKELY_OVERTLY_MALICIOUS)
 
@@ -973,18 +875,17 @@ class TestStdlibGadgetCoverage(TestCase):
                 pickled = Pickled([op.Proto.create(4), *reference, op.Stop()])
                 result = check_safety(pickled)
                 self.assertEqual(result.severity, Severity.POSSIBLY_UNSAFE)
-                self.assertEqual(
-                    result.detailed_results()["AnalysisResult"]["DottedGlobals"],
-                    "from email import message.EmailMessage",
+                self.assertIn(
+                    "from email import message.EmailMessage", triggers_for(result, "DottedGlobals")
                 )
                 self.assertNotIn(name, pickled.properties.likely_safe_imports)
 
     def test_simple_attribute_in_dotted_module_remains_allowed(self):
-        pickled = self.stack_global_call("email.message", "EmailMessage")
+        pickled = stack_global_call("email.message", "EmailMessage")
         self.assertEqual(check_safety(pickled).severity, Severity.LIKELY_SAFE)
 
     def test_unsafe_module_is_blocked(self):
-        pickled = self.stack_global_call("gzip", "GzipFile")
+        pickled = stack_global_call("gzip", "GzipFile")
         self.assertGreaterEqual(check_safety(pickled).severity, Severity.LIKELY_OVERTLY_MALICIOUS)
 
     def test_global_opcode_uses_exact_target_rule(self):
@@ -1019,5 +920,5 @@ class TestStdlibGadgetCoverage(TestCase):
         self.assertEqual(resolved[1].__name__, "parse")
 
     def test_benign_neighbor_remains_allowed(self):
-        pickled = self.stack_global_call("pathlib", "Path")
+        pickled = stack_global_call("pathlib", "Path")
         self.assertEqual(check_safety(pickled).severity, Severity.LIKELY_SAFE)

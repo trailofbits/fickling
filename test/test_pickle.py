@@ -100,7 +100,7 @@ class TestInterpreter(TestCase):
 
     def test_dict_with_multiple_setitems_batches(self):
         # Three batches exercise both the first update and a subsequent update.
-        value = {(i,): str(i) for i in range(2001)}
+        value: dict[tuple[int], str | dict[int, None]] = {(i,): str(i) for i in range(2001)}
         # Constructing the final value also takes two batches.
         value[(2000,)] = dict.fromkeys(range(1001))
         pickled = Pickled.load(dumps(value, protocol=4))
