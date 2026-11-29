@@ -1591,6 +1591,7 @@ class Interpreter:
         self.global_origins: dict[expr, tuple[str, str]] = {}
         self.literal_nodes: set[ast.AST] = set()
         self.bytearray_refs: set[ast.Name] = set()
+        self.literal_frozensets: set[ast.Name] = set()
         self.literal_key_dicts: set[ast.Name] = set()
         self.dict_keys_checked_through = 0
         self.stack: Stack[ast.expr | MarkObject] = Stack()
@@ -1674,7 +1675,7 @@ class Interpreter:
             finished = True
         if finished:
             for i, stmt in enumerate(self.module_body):
-                stmt.lineno = i + 1
+                stmt.lineno = stmt.end_lineno = i + 1
                 stmt.col_offset = 0
             self._module = ast.Module(list(self.module_body), type_ignores=[])
             raise StopIteration()
@@ -1736,6 +1737,21 @@ class Interpreter:
                     self.literal_key_dicts.clear()
                     break
         self.dict_keys_checked_through = len(self.module_body)
+
+    def can_hash_as_literals(self, elements: Iterable[ast.expr | None]) -> bool:
+        """Can each element be hashed and compared without invoking user code?"""
+        pending = list(elements)
+        seen: set[ast.Tuple] = set()
+        while pending:
+            element = pending.pop()
+            if isinstance(element, ast.Constant) or element in self.literal_frozensets:
+                continue
+            if not isinstance(element, ast.Tuple):
+                return False
+            if element not in seen:
+                seen.add(element)
+                pending.extend(element.elts)
+        return True
 
     def mutate_bytearray(self, target: ast.Name, method: str, operands: list[ast.expr]) -> None:
         literal_ints = all(
@@ -2322,21 +2338,6 @@ class Get(Opcode):
 class SetItems(StackSliceOpcode):
     name = "SETITEMS"
 
-    @staticmethod
-    def has_literal_keys(keys: Iterable[ast.expr | None]) -> bool:
-        pending = list(keys)
-        seen: set[ast.Tuple] = set()
-        while pending:
-            key = pending.pop()
-            if isinstance(key, ast.Constant):
-                continue
-            if not isinstance(key, ast.Tuple):
-                return False
-            if key not in seen:
-                seen.add(key)
-                pending.extend(key.elts)
-        return True
-
     def run(self, interpreter: Interpreter, stack_slice: list[ast.expr]):
         target = interpreter.stack.pop()
         if interpreter.is_bytearray(target):
@@ -2363,12 +2364,12 @@ class SetItems(StackSliceOpcode):
         else:
             interpreter.forget_possibly_modified_dicts()
             literal_dict = (
-                isinstance(target, ast.Dict) and self.has_literal_keys(target.keys)
+                isinstance(target, ast.Dict) and interpreter.can_hash_as_literals(target.keys)
             ) or target in interpreter.literal_key_dicts
             dict_name = interpreter.new_variable(target)
             ref = ast.Name(dict_name, ast.Load())
             update_dict = ast.Dict(keys=update_dict_keys, values=update_dict_values)
-            if literal_dict and self.has_literal_keys(update_dict_keys):
+            if literal_dict and interpreter.can_hash_as_literals(update_dict_keys):
                 interpreter.module_body.append(
                     ast.AugAssign(ast.Name(dict_name, ast.Store()), ast.BitOr(), update_dict)
                 )
@@ -2728,20 +2729,21 @@ class List(Opcode):
         interpreter.stack.append(ast.List(elts=objs[::-1], ctx=ast.Load()))
 
 
-class FrozenSet(Opcode):
+class FrozenSet(StackSliceOpcode):
     name = "FROZENSET"
 
-    def run(self, interpreter: Interpreter):
-        objs = []
-        while interpreter.stack:
-            obj = interpreter.stack.pop()
-            if isinstance(obj, MarkObject):
-                break
-            objs.append(obj)
-        else:
-            raise InterpretationError("Exhausted the stack while searching for a MarkObject!")
-
-        interpreter.stack.append(ast.Constant(ast.Set(elts=objs[::-1])))
+    def run(self, interpreter: Interpreter, stack_slice: list[ast.expr]):
+        # Bind the builtin at the opcode so a pickle global cannot shadow the constructor.
+        alias = f"_frozenset{interpreter.next_variable_id}"
+        binding = ast.ImportFrom("builtins", [ast.alias("frozenset", alias)], 0)
+        interpreter.module_body.append(binding)
+        interpreter.literal_nodes.add(binding)
+        value = ast.Call(ast.Name(alias, ast.Load()), [ast.Tuple(stack_slice, ast.Load())], [])
+        ref = ast.Name(interpreter.new_variable(value), ast.Load())
+        if interpreter.can_hash_as_literals(stack_slice):
+            interpreter.literal_nodes.add(value)
+            interpreter.literal_frozensets.add(ref)
+        interpreter.stack.append(ref)
 
 
 class Dup(Opcode):
