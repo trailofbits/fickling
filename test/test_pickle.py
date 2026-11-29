@@ -1,4 +1,5 @@
 import ast
+import io
 import pickle
 from ast import unparse
 from collections import OrderedDict
@@ -8,6 +9,8 @@ from pathlib import Path
 from pickle import dumps, loads
 from tempfile import NamedTemporaryFile
 from unittest import TestCase
+
+import pytest
 
 import fickling
 from fickling import fickle as fpickle
@@ -692,3 +695,65 @@ class TestInterpreter(TestCase):
             self.assertEqual(result, real_result)
         finally:
             copyreg.remove_extension("os.path", "join", 200)
+
+
+class TestUnimplementedOpcodeRegression(TestCase):
+    """Protocol-0 FLOAT and protocol-5 out-of-band buffers previously raised
+    NotImplementedError at load time, crashing analysis on benign pickles."""
+
+    def test_float_proto0(self):
+        pickled = Pickled.load(io.BytesIO(dumps(1.5, protocol=0)))
+        self.assertEqual(1.5, get_result(pickled))
+
+    def test_next_buffer_does_not_crash(self):
+        stream = Pickled([fpickle.Proto.create(5), fpickle.NextBuffer(), fpickle.Stop()]).dumps()
+        pickled = Pickled.load(io.BytesIO(stream))
+        names = [n.id for n in ast.walk(pickled.ast) if isinstance(n, ast.Name)]
+        self.assertIn("out_of_band_buffer", names)
+        self.assertEqual(check_safety(pickled).to_dict()["severity"], "LIKELY_SAFE")
+
+
+@pytest.mark.parametrize("value", [bytearray(b"hi"), b"hi"], ids=["writable", "readonly"])
+def test_readonly_buffer_matches_pickle_loads(value):
+    # Protocol 3 encodes bytearray via its public built-in constructor, without
+    # relying on the separately implemented BYTEARRAY8 opcode.
+    encoded = dumps(value, protocol=3)
+    stream = (
+        fpickle.Proto.create(5).encode()
+        + encoded[2:-1]
+        + pickle.READONLY_BUFFER
+        + pickle.DUP
+        + pickle.TUPLE2
+        + pickle.STOP
+    )
+    expected = loads(stream)
+
+    pickled = Pickled.load(stream)
+    result = get_result(pickled)
+
+    for item, expected_item in zip(result, expected, strict=True):
+        assert type(item) is type(expected_item)
+        assert item == expected_item
+        assert memoryview(item).readonly == memoryview(expected_item).readonly
+    assert (result[0] is result[1]) == (expected[0] is expected[1])
+    # READONLY_BUFFER itself must not change the safety verdict of the pickle.
+    without = (
+        fpickle.Proto.create(5).encode() + encoded[2:-1] + pickle.DUP + pickle.TUPLE2 + pickle.STOP
+    )
+    assert check_safety(pickled).severity == check_safety(Pickled.load(without)).severity
+
+
+def test_readonly_buffer_keeps_reduced_call_unsafe():
+    stream = Pickled(
+        [
+            fpickle.Proto.create(5),
+            fpickle.Global.create("builtins", "eval"),
+            fpickle.ShortBinUnicode("print('test') or bytearray(b'hi')"),
+            fpickle.TupleOne(),
+            fpickle.Reduce(),
+            fpickle.ReadOnlyBuffer(),
+            fpickle.Stop(),
+        ]
+    ).dumps()
+
+    assert check_safety(Pickled.load(stream)).severity == Severity.OVERTLY_MALICIOUS
