@@ -26,7 +26,7 @@ def _create_zip_with_pickle(zip_path, member_name, data):
 
 class TestScanFile(unittest.TestCase):
     def test_detects_malicious_payload(self):
-        with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as f:
+        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as f:
             pickle.dump(Payload(), f)
             path = f.name
         try:
