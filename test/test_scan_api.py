@@ -249,15 +249,16 @@ class TestRelaxedZipFile(unittest.TestCase):
         finally:
             Path(zip_path).unlink()
 
-    def test_reads_file_with_bad_crc(self):
-        content = b"test pickle data"
+    def test_reads_and_scans_member_with_bad_crc(self):
+        content = pickle.dumps(os.system)
         with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as f:
             zip_path = f.name
         try:
             with zipfile.ZipFile(zip_path, "w") as zf:
-                zf.writestr("data.pkl", content)
+                zf.writestr("model/data.pkl", content)
+                zf.writestr("model/metadata.pkl", pickle.dumps({"version": 1}))
 
-            # Corrupt the CRC-32 in the central directory entry
+            # Corrupt the CRC-32 in the first member's central directory entry
             # (offset 16 from PK\x01\x02 signature)
             raw = bytearray(Path(zip_path).read_bytes())
             cd_sig = b"PK\x01\x02"
@@ -271,11 +272,19 @@ class TestRelaxedZipFile(unittest.TestCase):
                 zipfile.ZipFile(zip_path, "r") as zf,
                 self.assertRaises(zipfile.BadZipFile),
             ):
-                zf.read("data.pkl")
+                zf.read("model/data.pkl")
 
             # RelaxedZipFile should succeed
             with RelaxedZipFile(zip_path, "r") as rzf:
-                data = rzf.read("data.pkl")
+                data = rzf.read("model/data.pkl")
                 self.assertEqual(data, content)
+
+            results = scan_zip_archive(zip_path)
+            flagged = results["model/data.pkl"]
+            self.assertEqual(flagged.errors, [])
+            self.assertGreaterEqual(flagged.severity, Severity.LIKELY_OVERTLY_MALICIOUS)
+            sibling = results["model/metadata.pkl"]
+            self.assertEqual(sibling.errors, [])
+            self.assertEqual(sibling.severity, Severity.LIKELY_SAFE)
         finally:
             Path(zip_path).unlink()
