@@ -137,9 +137,7 @@ ignore = [
   "T201",  # print statements (needed for CLI)
   # builtin open() is fine; Path.open() is a style preference with no behavioral gain
   "PTH123",
-  # several call sites intentionally manage the handle themselves: the temporary files in
-  # polyglot.py must be closed before their path is reopened by the recursive scan, and cli.py
-  # binds either a stdio stream or an opened file to the same variable
+  # cli.py binds either a stdio stream or an opened file to the same variable
   "SIM115",
 ]
 
