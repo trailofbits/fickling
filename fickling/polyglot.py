@@ -1,21 +1,27 @@
+import errno
+import io
 import os
 import shutil
 import stat
 import tarfile
-import tempfile
 import zipfile
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict
+from secrets import token_hex
+from tempfile import gettempprefix
+from typing import NotRequired, TypedDict
 
 import numpy.lib.format as npformat
 
+from fickling.exception import ResourceExhaustionError
 from fickling.fickle import Pickled, StackedPickle
 
 # Optional 7z support
 try:
     import py7zr
     import py7zr.exceptions
-    from py7zr.io import BytesIOFactory
+    from py7zr.io import BytesIOFactory, Py7zBytesIO
 
     HAS_7Z_SUPPORT = True
     _7Z_ARCHIVE_ERROR: type[BaseException] = py7zr.exceptions.ArchiveError
@@ -77,13 +83,77 @@ def check_and_find_in_zip(
         return None if return_path else False
 
 
+class _MemberBuffer(io.BytesIO):
+    def __init__(self, data=b""):
+        super().__init__(data)
+        # py7zr uses the input basename for an unnamed entry. Nested archives used
+        # to get a generated temporary basename. Only the name is needed here.
+        self.name = f"{gettempprefix()}{token_hex(4)}"
+
+
+class _MemoryReader(io.BufferedIOBase):
+    """A read-only view that rejects seeks before the start, as a regular file does."""
+
+    def __init__(self, buffer: io.BytesIO):
+        self._buffer = buffer
+        self.name = getattr(buffer, "name", None)
+        self._size = buffer.seek(0, io.SEEK_END)
+        buffer.seek(0)
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self._buffer.tell()
+
+    def seek(self, offset, whence=io.SEEK_SET, /):
+        if offset < 0 and whence in (io.SEEK_SET, io.SEEK_CUR, io.SEEK_END):
+            if whence == io.SEEK_CUR:
+                offset += self.tell()
+            elif whence == io.SEEK_END:
+                offset += self._size
+            if offset < 0:
+                raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+            return self._buffer.seek(offset)
+        return self._buffer.seek(offset, whence)
+
+    def read(self, size=-1, /):
+        return self._buffer.read(size)
+
+    def readinto(self, buffer, /):
+        return self._buffer.readinto(buffer)
+
+    def readline(self, size=-1, /):
+        return self._buffer.readline(size)
+
+
+@contextmanager
+def _open_input(source):
+    """Open a path or borrow a seekable binary stream from its beginning."""
+    if isinstance(source, (str, bytes, os.PathLike)):
+        with open(source, "rb") as stream:
+            yield stream
+    else:
+        position = source.tell()
+        try:
+            source.seek(0)
+            if isinstance(source, io.BytesIO):
+                with _MemoryReader(source) as reader:
+                    yield reader
+            else:
+                yield source
+        finally:
+            source.seek(position)
+
+
 def is_7z_file(file_path) -> bool:
-    """Check if a file is a 7z archive by reading its magic bytes."""
+    """Recognize the 7z signature on a path or seekable stream."""
     try:
-        with open(file_path, "rb") as f:
-            magic = f.read(6)
-            # 7z magic bytes: 37 7A BC AF 27 1C
-            return magic == b"7z\xbc\xaf'\x1c"
+        with _open_input(file_path) as file:
+            return file.read(6) == b"7z\xbc\xaf'\x1c"
     except OSError:
         return False
 
@@ -170,12 +240,13 @@ class FileProperties(TypedDict):
     has_model_json: bool
     has_attributes_pkl: bool
     is_7z: bool
+    children: NotRequired[dict[str, "FileProperties | None"]]
 
 
 def find_file_properties(file_path, print_properties=False) -> FileProperties:
-    """For a more granular analysis, we separate property discovery and format identification"""
+    """Identify formats on a path or seekable stream, preserving a caller's position."""
     properties = {}
-    with open(file_path, "rb") as file:
+    with _open_input(file_path) as file:
         # PyTorch's torch.load() enforces a specific magic number at offset 0 for ZIP
         is_torch_zip = _is_zipfile(file)
         properties["is_torch_zip"] = is_torch_zip
@@ -227,93 +298,148 @@ def find_file_properties(file_path, print_properties=False) -> FileProperties:
             }
         properties.update(torch_zip_results)
 
-    # Check for 7z archive (requires file path, not file handle)
-    is_7z = is_7z_file(file_path)
-    properties["is_7z"] = is_7z
+        properties["is_7z"] = is_7z_file(file)
 
     if print_properties:
         print("\nproperties:", properties, "\n")
     return properties
 
 
-def find_file_properties_recursively(file_path, print_properties=False):
-    """Property discovery that looks inside zip and tar archives"""
-    properties = find_file_properties(file_path, print_properties)
+# Shared by all archive members in one recursive scan, including nested archives.
+DEFAULT_MAX_EXTRACTION_BYTES = 128 * 1024 * 1024  # 128 MiB
 
-    # check zip
-    check_zip = properties["is_standard_zip"]
-    # if it's the correct type of zip to be torch, make sure it's not a torch file
-    if check_zip and not properties["is_standard_not_torch"]:
-        for key in properties:
-            if key.startswith("has_") and properties[key]:
-                # if it is a torch file, no need to check it
-                check_zip = False
-                break
-    # actually check the zip
-    if check_zip:
-        properties["children"] = {}
-        with zipfile.ZipFile(file_path) as zipped_file:
-            for fname in zipped_file.namelist():
-                info = zipped_file.getinfo(fname)
-                mode = info.external_attr >> 16
-                if info.is_dir():
-                    continue
-                if stat.S_IFMT(mode) in (0, stat.S_IFREG):
-                    _tempfile = tempfile.NamedTemporaryFile(delete=False)
-                    try:
-                        _tempfile.write(zipped_file.read(fname))
-                        _tempfile.close()
-                        properties["children"][fname] = find_file_properties_recursively(
-                            _tempfile.name, print_properties
-                        )
-                    finally:
-                        Path(_tempfile.name).unlink()
 
-    # check tar
-    if properties["is_tar"]:  # tar archive
-        properties["children"] = {}
-        with tarfile.TarFile(file_path) as tarred_file:
-            for fname in tarred_file.getmembers():
-                if fname.isfile():
-                    if not (content := tarred_file.extractfile(fname)):
-                        properties["children"][fname.name] = None
-                        continue
-                    _tempfile = tempfile.NamedTemporaryFile(delete=False)
-                    try:
-                        _tempfile.write(content.read())
-                        _tempfile.close()
-                        properties["children"][fname.name] = find_file_properties_recursively(
-                            _tempfile.name, print_properties
-                        )
-                    finally:
-                        Path(_tempfile.name).unlink()
+@dataclass
+class _ExtractionBudget:
+    limit: int
+    used: int = 0
 
-    # check 7z
-    if HAS_7Z_SUPPORT and properties.get("is_7z"):
-        if "children" not in properties:
-            properties["children"] = {}
-        try:
-            with py7zr.SevenZipFile(file_path, mode="r") as archive:
+    def check(self, size: int) -> None:
+        if self.used + size > self.limit:
+            raise ResourceExhaustionError("archive extraction bytes", self.limit, self.used + size)
+
+    def charge(self, size: int) -> None:
+        self.check(size)
+        self.used += size
+
+
+if HAS_7Z_SUPPORT:
+
+    class _SevenZipMember(Py7zBytesIO):
+        def __init__(self, filename, limit, budget):
+            super().__init__(filename, limit)
+            self.budget = budget
+
+        def write(self, s: bytes | bytearray) -> int:
+            self.budget.charge(len(s))
+            return super().write(s)
+
+    class _SevenZipFactory(BytesIOFactory):
+        def __init__(self, limit, budget):
+            super().__init__(limit)
+            self.budget = budget
+
+        def create(self, filename):
+            member = self.products[filename] = _SevenZipMember(filename, self.limit, self.budget)
+            return member
+
+    @contextmanager
+    def _open_7z_members(file, budget):
+        with ExitStack() as streams:
+            # py7zr requires an IOBase even for a caller-owned binary file wrapper.
+            if not isinstance(file, io.IOBase):
+                file = io.BufferedReader(file)
+                streams.callback(file.detach)
+            with py7zr.SevenZipFile(file, mode="r") as archive:
                 entries = archive.list()
-                targets = [e.filename for e in entries if e.is_file and not e.is_symlink]
+                targets = [
+                    entry.filename for entry in entries if entry.is_file and not entry.is_symlink
+                ]
                 if targets:
-                    max_size = max(e.uncompressed for e in entries if e.filename in set(targets))
-                    factory = BytesIOFactory(limit=max_size)
+                    target_names = set(targets)
+                    sizes = [
+                        entry.uncompressed for entry in entries if entry.filename in target_names
+                    ]
+                    budget.check(sum(sizes))
+                    factory = _SevenZipFactory(max(sizes), budget)
                     archive.extract(targets=targets, factory=factory)
-                    for fname in targets:
-                        bio = factory.get(fname)
-                        bio.seek(0)
-                        _tempfile = tempfile.NamedTemporaryFile(delete=False)
-                        try:
-                            _tempfile.write(bio.read())
-                            _tempfile.close()
-                            properties["children"][fname] = find_file_properties_recursively(
-                                _tempfile.name, print_properties
-                            )
-                        finally:
-                            Path(_tempfile.name).unlink()
+                    # py7zr can rename duplicate output buffers. Look up the original
+                    # target names in listing order, as the path-based scanner does.
+                    yield ((name, factory.get(name)) for name in targets)
+                else:
+                    yield ()
+
+
+def find_file_properties_recursively(
+    file_path, print_properties=False, *, max_extraction_bytes: int = DEFAULT_MAX_EXTRACTION_BYTES
+) -> FileProperties:
+    """Scan a path or seekable binary stream, including its archive members.
+
+    max_extraction_bytes limits the total member bytes extracted across all levels.
+    The root input is excluded. Exceeding the limit raises ResourceExhaustionError.
+    """
+    if max_extraction_bytes < 0:
+        raise ValueError("max_extraction_bytes must be nonnegative")
+    return _scan_input(file_path, print_properties, _ExtractionBudget(max_extraction_bytes))
+
+
+def _scan_input(source, print_properties, budget):
+    with _open_input(source) as file:
+        return _scan_stream(file, print_properties, budget)
+
+
+def _scan_stream(file, print_properties, budget) -> FileProperties:
+    properties = find_file_properties(file, print_properties)
+
+    def scan_member(source):
+        # Format probes seek repeatedly. Decompress once and give them a seekable stream.
+        with _MemberBuffer() as member:
+            while chunk := source.read(io.DEFAULT_BUFFER_SIZE):
+                budget.charge(len(chunk))
+                member.write(chunk)
+            return _scan_input(member, print_properties, budget)
+
+    torch_archive = properties["is_torch_zip"] and any(
+        value for key, value in properties.items() if key.startswith("has_")
+    )
+    if properties["is_standard_zip"] and not torch_archive:
+        children = properties["children"] = {}
+        with zipfile.ZipFile(file) as archive:
+            # The path-based scanner resolves duplicate names through ZipFile.getinfo.
+            for name in archive.namelist():
+                entry = archive.getinfo(name)
+                file_type = stat.S_IFMT(entry.external_attr >> 16)
+                if entry.is_dir() or file_type not in (0, stat.S_IFREG):
+                    continue
+                budget.check(entry.file_size)
+                with archive.open(name) as source:
+                    children[name] = scan_member(source)
+
+    if properties["is_tar"]:
+        children = properties["children"] = {}
+        file.seek(0)
+        # Detection accepts compressed TARs. Recursive extraction historically opens raw TAR only.
+        with tarfile.TarFile(fileobj=file) as archive:
+            for entry in archive.getmembers():
+                if entry.isfile():
+                    budget.check(entry.size)
+                    source = archive.extractfile(entry)
+                    if source is None:
+                        children[entry.name] = None
+                    else:
+                        with source:
+                            children[entry.name] = scan_member(source)
+
+    if HAS_7Z_SUPPORT and properties["is_7z"]:
+        children = properties.setdefault("children", {})
+        file.seek(0)
+        try:
+            with _open_7z_members(file, budget) as members:
+                for name, member in members:
+                    member.seek(0)
+                    with _MemberBuffer(member.read()) as stream:
+                        children[name] = _scan_input(stream, print_properties, budget)
         except (OSError, _7Z_ARCHIVE_ERROR):
-            # Graceful degradation on 7z errors
             pass
 
     return properties
@@ -323,16 +449,13 @@ def check_if_legacy_format(file: str | os.PathLike[str]) -> bool:
     """PyTorch v0.1.1: Tar file with sys_info, pickle, storages, and tensors"""
     required_entries = {"pickle", "storages", "tensors"}
     found_entries = set()
-    print("check_if_legacy_format")
     try:
         with tarfile.open(file, mode="r:", format=tarfile.PAX_FORMAT) as tar:
             for member in iter(tar.next, None):
                 found_entries.add(member.name)
                 if required_entries.issubset(found_entries):
-                    print("True")
                     return True
     except Exception:  # noqa
-        print("False")
         return False
     return False
 

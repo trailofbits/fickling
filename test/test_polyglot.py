@@ -1,10 +1,17 @@
+import io
 import random
+import stat
 import string
+import struct
 import tarfile
 import tempfile
 import unittest
 import zipfile
+from binascii import crc32
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import py7zr
@@ -12,6 +19,7 @@ import torch
 from torchvision import models
 
 from fickling import polyglot
+from fickling.exception import ResourceExhaustionError
 from fickling.polyglot import FileProperties
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
@@ -128,10 +136,10 @@ class TestPolyglotModule(unittest.TestCase):
         self.assertEqual(formats, ["TorchScript v1.4", "TorchScript v1.3", "PyTorch v1.3"])
 
     def test_legacy_tar(self):
-        formats = polyglot.identify_pytorch_file_format(
-            self.filename_legacy_tar, print_properties=True
-        )
+        with redirect_stdout(io.StringIO()) as output:
+            formats = polyglot.identify_pytorch_file_format(self.filename_legacy_tar)
         self.assertEqual(formats, ["PyTorch v0.1.1"])
+        self.assertEqual(output.getvalue(), "")
 
     def test_zip(self):
         formats = polyglot.identify_pytorch_file_format(self.zip_filename)
@@ -217,3 +225,166 @@ class TestPolyglotModule(unittest.TestCase):
         )
         formats = polyglot.identify_pytorch_file_format(self.standard_torchscript_polyglot_name)
         self.assertTrue({"PyTorch v1.3", "TorchScript v1.4"}.issubset(formats))
+
+
+class TestRecursiveStreams(unittest.TestCase):
+    def test_nested_archives_share_one_budget(self):
+        leaf = b"I1\nI2\n."
+        sevenz = io.BytesIO()
+        with py7zr.SevenZipFile(sevenz, "w") as archive:
+            archive.writestr(leaf, "value.pkl")
+            archive.writestr(b"x", "sibling")
+
+        tar = io.BytesIO()
+        with tarfile.open(fileobj=tar, mode="w:") as archive:
+            entry = tarfile.TarInfo("inner.7z")
+            entry.size = len(sevenz.getvalue())
+            sevenz.seek(0)
+            archive.addfile(entry, sevenz)
+
+        root = io.BytesIO()
+        with zipfile.ZipFile(root, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("inner.tar", tar.getvalue())
+
+        total = len(tar.getvalue()) + len(sevenz.getvalue()) + len(leaf) + 1
+        root.seek(3)
+        with patch("tempfile.NamedTemporaryFile", side_effect=AssertionError("wrote to disk")):
+            properties = polyglot.find_file_properties_recursively(root, max_extraction_bytes=total)
+        children = properties["children"]["inner.tar"]["children"]["inner.7z"]["children"]
+        self.assertTrue(children["value.pkl"]["is_valid_pickle"])
+        self.assertIn("sibling", children)
+        self.assertEqual(root.tell(), 3)
+        with self.assertRaises(ResourceExhaustionError) as error:
+            polyglot.find_file_properties_recursively(root, max_extraction_bytes=total - 1)
+        self.assertEqual((error.exception.limit, error.exception.actual), (total - 1, total))
+        self.assertEqual(root.tell(), 3)
+
+    def test_compressed_tar_is_detected_but_raw_tar_recursion_rejects_it(self):
+        root = io.BytesIO()
+        with tarfile.open(fileobj=root, mode="w:gz") as archive:
+            archive.addfile(tarfile.TarInfo("empty"))
+
+        self.assertTrue(polyglot.find_file_properties(root)["is_tar"])
+        with self.assertRaises(tarfile.ReadError):
+            polyglot.find_file_properties_recursively(root)
+
+    def test_zip_uses_last_entry_for_duplicate_name_and_type(self):
+        root = io.BytesIO()
+        with zipfile.ZipFile(root, "w") as archive:
+            archive.writestr("entry", "first")
+            link = zipfile.ZipInfo("entry")
+            link.external_attr = (stat.S_IFLNK | 0o777) << 16
+            with self.assertWarnsRegex(UserWarning, "Duplicate name"):
+                archive.writestr(link, "target")
+
+        self.assertEqual(polyglot.find_file_properties_recursively(root)["children"], {})
+
+    def test_7z_uses_listed_name_for_duplicate_members(self):
+        root = io.BytesIO()
+        with py7zr.SevenZipFile(root, "w") as archive:
+            archive.writestr(b"I1\nI2\n.", "entry")
+            archive.writestr(b"second", "entry")
+
+        self.assertEqual(
+            polyglot.find_file_properties_recursively(root)["children"],
+            {"entry": _make_properties(is_valid_pickle=True)},
+        )
+
+    def test_7z_unnamed_member_uses_input_basename(self):
+        # py7zr's writer requires a name. Build a 7z whose FilesInfo omits the Name property.
+        payload = b"abc"
+        next_header = bytes.fromhex(
+            "01 04 "  # Header, MainStreamsInfo
+            "06 00 01 09 03 00 "  # PackInfo: one 3-byte stream at offset 0
+            "07 0b 01 00 01 01 00 "  # UnpackInfo: one inline folder with a Copy coder
+            "0c 03 00 "  # Unpacked size 3, end UnpackInfo
+            "08 00 00 "  # Default substream, end MainStreamsInfo
+            "05 01 00 "  # FilesInfo: one file, end of properties
+            "00"  # End Header
+        )
+        # The next-header offset is measured from the start of the payload.
+        start_header = struct.pack("<QQI", len(payload), len(next_header), crc32(next_header))
+        # 7z magic, major and minor version, then the start-header checksum.
+        prefix = struct.pack("<6sBBI", b"7z\xbc\xaf'\x1c", 0, 4, crc32(start_header))
+        data = prefix + start_header + payload + next_header
+
+        stream = io.BytesIO(data)
+        stream.name = "weights.7z"
+        self.assertEqual(
+            set(polyglot.find_file_properties_recursively(stream)["children"]), {"weights"}
+        )
+
+        outer = io.BytesIO()
+        with zipfile.ZipFile(outer, "w") as archive:
+            archive.writestr("inner.7z", data)
+        inner = polyglot.find_file_properties_recursively(outer)["children"]["inner.7z"]
+        (name,) = inner["children"]
+        self.assertTrue(name.startswith(tempfile.gettempprefix()))
+        self.assertEqual(inner["children"][name], _make_properties())
+
+    def test_member_reader_seeks_like_a_file(self):
+        with tempfile.TemporaryFile("w+b") as file, io.BytesIO(b"abc") as buffer:
+            file.write(b"abc")
+            with polyglot._open_input(buffer) as stream:
+                for origin in (io.SEEK_SET, io.SEEK_CUR, io.SEEK_END):
+                    with self.subTest(origin=origin):
+                        file.seek(1)
+                        stream.seek(1)
+                        with self.assertRaises(OSError) as expected:
+                            file.seek(-4, origin)
+                        with self.assertRaises(OSError) as actual:
+                            stream.seek(-4, origin)
+                        self.assertEqual(actual.exception.errno, expected.exception.errno)
+                        self.assertEqual(stream.read(), file.read())
+
+    def test_limit_checks_bytes_delivered_by_reader(self):
+        root = io.BytesIO()
+        with zipfile.ZipFile(root, "w") as archive:
+            archive.writestr("member", b"x")
+        # Keep the archive valid and simulate a reader returning more than its declared size.
+        with (
+            patch.object(zipfile.ZipFile, "open", return_value=io.BytesIO(b"xx")),
+            self.assertRaises(ResourceExhaustionError) as error,
+        ):
+            polyglot.find_file_properties_recursively(root, max_extraction_bytes=1)
+        self.assertEqual(error.exception.actual, 2)
+
+    def test_7z_writer_checks_actual_output_and_preserves_caller_stream(self):
+        # NamedTemporaryFile provides a seekable wrapper rather than an IOBase.
+        payload = io.BytesIO()
+        with py7zr.SevenZipFile(payload, "w") as archive:
+            archive.writestr(b"xx", "member")
+        with tempfile.NamedTemporaryFile() as root:
+            root.write(payload.getvalue())
+            root.seek(0)
+            entry = SimpleNamespace(
+                filename="member", is_file=True, is_symlink=False, uncompressed=1
+            )
+            with (
+                patch.object(py7zr.SevenZipFile, "list", return_value=[entry]),
+                self.assertRaises(ResourceExhaustionError) as error,
+            ):
+                polyglot.find_file_properties_recursively(root, max_extraction_bytes=1)
+            self.assertEqual(error.exception.actual, 2)
+            self.assertEqual(root.tell(), 0)
+
+    def test_skips_torch_members_and_links(self):
+        torch_zip = io.BytesIO()
+        with zipfile.ZipFile(torch_zip, "w") as archive:
+            archive.writestr("model/data.pkl", b"x")
+
+        root = io.BytesIO()
+        with zipfile.ZipFile(root, "w") as archive:
+            archive.writestr("inner.pt", torch_zip.getvalue())
+            archive.mkdir("dir/")
+            link = zipfile.ZipInfo("link")
+            link.external_attr = (stat.S_IFLNK | 0o777) << 16
+            archive.writestr(link, "inner.pt")
+
+        properties = polyglot.find_file_properties_recursively(
+            root, max_extraction_bytes=len(torch_zip.getvalue())
+        )
+        self.assertEqual(set(properties["children"]), {"inner.pt"})
+        torch_properties = properties["children"]["inner.pt"]
+        self.assertTrue(torch_properties["has_data_pkl"])
+        self.assertNotIn("children", torch_properties)
