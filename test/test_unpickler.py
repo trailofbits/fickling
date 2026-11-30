@@ -1,13 +1,14 @@
 import io
 import pickle
 import unittest
+from collections import Counter
 
 import numpy
 import torch
 
 from fickling import hook
 from fickling.exception import UnsafeFileError
-from fickling.ml import FicklingMLUnpickler
+from fickling.ml import ML_ALLOWLIST, FicklingMLUnpickler
 from test._helpers import blocked_pickle
 
 
@@ -29,6 +30,19 @@ class Bypass:
 
     def __reduce__(self):
         return (torch.storage._load_from_bytes, (self.data,))
+
+
+class TestUnpicklerAllowlist(unittest.TestCase):
+    def test_also_allow_is_local_to_one_unpickler(self):
+        data = pickle.dumps(Counter)
+        self.assertNotIn("Counter", ML_ALLOWLIST["collections"])
+        self.addCleanup(ML_ALLOWLIST["collections"].pop, "Counter", None)
+
+        custom = FicklingMLUnpickler(io.BytesIO(data), also_allow=["collections.Counter"])
+        self.assertIs(custom.load(), Counter)
+        self.assertNotIn("Counter", ML_ALLOWLIST["collections"])
+        with self.assertRaises(UnsafeFileError):
+            FicklingMLUnpickler(io.BytesIO(data)).load()
 
 
 class TestNestedUnpicklers(unittest.TestCase):
