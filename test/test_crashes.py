@@ -174,6 +174,20 @@ AABfbW9kdWxlc3E2aAopUnE3WAUAAABfa2V5c3E4fXE5aANOc3VidS4="""
         results = check_safety(loaded)
         self.assertGreater(results.severity, Severity.LIKELY_SAFE)
 
+    def test_dup_without_a_value(self):
+        # CPython rejects DUP on an empty stack or on a MARK (stack underflow)
+        cases = {
+            "empty stack": [Dup()],
+            "mark on top": [Mark(), Dup(), Tuple()],
+        }
+        for name, opcodes in cases.items():
+            with self.subTest(name):
+                pickled = Pickled([Proto.create(4), *opcodes, Stop()])
+
+                _ = pickled.ast
+                self.assertTrue(pickled.has_interpretation_error)
+                self.assertGreater(check_safety(pickled).severity, Severity.LIKELY_SAFE)
+
     def test_cyclic_pickle(self):
         """Reproduces https://github.com/trailofbits/fickling/issues/196"""
         # List with itself as value: L = []; L.append(L)
