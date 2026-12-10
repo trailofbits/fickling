@@ -130,6 +130,21 @@ class TestInterpreter(TestCase):
     def test_bytes(self):
         pass
 
+    def test_string_encoding(self):
+        # CPython 3 never writes these opcodes. The expected bytes are the Python 2 pickles, with
+        # memo opcodes dropped, that CPython's Lib/test/pickletester.py loads.
+        for opcode, arg, expected in (
+            (fpickle.String, "a\x00\xa0", b"S'a\\x00\\xa0'\n."),
+            (fpickle.ShortBinString, "a\x00\xa0", b"U\x03a\x00\xa0."),
+            (fpickle.BinString, "x" * 300, b"T" + (300).to_bytes(4, "little") + b"x" * 300 + b"."),
+        ):
+            with self.subTest(opcode=opcode.name):
+                self.assertEqual(Pickled([opcode(arg), fpickle.Stop()]).dumps(), expected)
+                for text in (arg, 'it\'s "quoted" \\ \n\xff'):
+                    data = Pickled([opcode(text), fpickle.Stop()]).dumps()
+                    for load in (loads, pickle._loads):
+                        self.assertEqual(load(data, encoding="latin1"), text)
+
     def test_bytearray8_round_trip(self):
         for size in (0, 256, 65536):
             with self.subTest(size=size):
