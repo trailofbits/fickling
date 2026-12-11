@@ -764,18 +764,7 @@ class StackSliceOpcode(Opcode):
         orig_run = cls.run
 
         def run_wrapper(self, interpreter: Interpreter):
-            args = []
-            while True:
-                if not interpreter.stack:
-                    raise InterpretationError(
-                        "Exhausted the stack while searching for a MarkObject!"
-                    )
-                obj = interpreter.stack.pop()
-                if isinstance(obj, MarkObject):
-                    break
-                args.append(obj)
-            args = list(reversed(args))
-            return orig_run(self, interpreter, args)
+            return orig_run(self, interpreter, interpreter.stack.pop_to_mark())
 
         cls.run = run_wrapper
 
@@ -1530,12 +1519,38 @@ class Stack(GenericSequence, Generic[T]):
     def __len__(self) -> int:
         return len(self._stack)
 
-    def pop(self):
+    def _check_value_on_top(self, action: str) -> None:
         if not self._stack:
             if self.opcode is None:
                 raise IndexError("Stack is empty")
-            raise IndexError(f"Opcode {self.opcode!s} attempted to pop from an empty stack")
+            raise IndexError(f"Opcode {self.opcode!s} attempted to {action} an empty stack")
+        if isinstance(self._stack[-1], MarkObject):
+            # Like CPython, a MARK is a boundary on the stack, not a value an opcode can consume
+            # (stack underflow).
+            name = "An opcode" if self.opcode is None else f"Opcode {self.opcode.name}"
+            raise InterpretationError(f"{name} expected a value on the stack but found a MARK")
+
+    def pop(self):
+        self._check_value_on_top("pop from")
         return self._stack.pop()
+
+    def peek(self):
+        self._check_value_on_top("read the top of")
+        return self._stack[-1]
+
+    def pop_to_mark(self) -> list:
+        """Pop the values above the topmost MARK, and the MARK itself.
+
+        The values are returned in stack order, bottom first.
+        """
+        values = []
+        while self._stack:
+            obj = self._stack.pop()
+            if isinstance(obj, MarkObject):
+                values.reverse()
+                return values
+            values.append(obj)
+        raise InterpretationError("Exhausted the stack while searching for a MarkObject!")
 
     def push(self, obj: T):
         self._stack.append(obj)
@@ -1959,7 +1974,7 @@ class Put(Opcode):
 
     def run(self, interpreter: Interpreter):
         interpreter.track_put()
-        interpreter.memory[self.arg] = interpreter.stack[-1]
+        interpreter.memory[self.arg] = interpreter.stack.peek()
 
     def encode_body(self) -> bytes:
         # Encode memo_id as decimal \n terminated string
@@ -1971,7 +1986,7 @@ class BinPut(Opcode):
 
     def run(self, interpreter: Interpreter):
         interpreter.track_put()
-        interpreter.memory[self.arg] = interpreter.stack[-1]
+        interpreter.memory[self.arg] = interpreter.stack.peek()
 
     def encode_body(self):
         assert self.arg <= 255, "BINPUT only supports 1-byte memo indexing"
@@ -2020,14 +2035,7 @@ class AddItems(Opcode):
     name = "ADDITEMS"
 
     def run(self, interpreter: Interpreter):
-        to_add = []
-        while interpreter.stack:
-            obj = interpreter.stack.pop()
-            if isinstance(obj, MarkObject):
-                break
-            to_add.append(obj)
-        else:
-            raise InterpretationError("Exhausted the stack while searching for a MarkObject!")
+        to_add = interpreter.stack.pop_to_mark()[::-1]
         if not interpreter.stack:
             raise InterpretationError("Stack was empty; expected a pyset")
         pyset = interpreter.stack[-1]
@@ -2071,36 +2079,25 @@ class Pop(Opcode):
     name = "POP"
 
     def run(self, interpreter: Interpreter):
-        interpreter.stack.pop()
+        if interpreter.stack and isinstance(interpreter.stack[-1], MarkObject):
+            # Like CPython, POP discards a MARK that is on top of the stack.
+            interpreter.stack.pop_to_mark()
+        else:
+            interpreter.stack.pop()
 
 
 class PopMark(Opcode):
     name = "POP_MARK"
 
     def run(self, interpreter: Interpreter):
-        objs = []
-        while interpreter.stack:
-            obj = interpreter.stack.pop()
-            if isinstance(obj, MarkObject):
-                break
-            objs.append(obj)
-        else:
-            raise InterpretationError("Exhausted the stack while searching for a MarkObject!")
-        return objs
+        return interpreter.stack.pop_to_mark()[::-1]
 
 
 class Obj(Opcode):
     name = "OBJ"
 
     def run(self, interpreter: Interpreter):
-        args = []
-        while interpreter.stack:
-            arg = interpreter.stack.pop()
-            if isinstance(arg, MarkObject):
-                break
-            args.insert(0, arg)
-        else:
-            raise InterpretationError("Exhausted the stack while searching for a MarkObject!")
+        args = interpreter.stack.pop_to_mark()
         kls = args.pop(0)
         if args or hasattr(kls, "__getinitargs__") or not isinstance(kls, type):
             call = ast.Call(kls, args, [])
@@ -2477,7 +2474,7 @@ class Memoize(Opcode):
 
     def run(self, interpreter: Interpreter):
         interpreter.track_put()
-        interpreter.memory[len(interpreter.memory)] = interpreter.stack[-1]
+        interpreter.memory[len(interpreter.memory)] = interpreter.stack.peek()
 
 
 class Append(Opcode):
@@ -2659,28 +2656,14 @@ class Dict(Opcode):
     name = "DICT"
 
     def run(self, interpreter: Interpreter):
-        i = 0
-        keys = []
-        values = []
-
-        while interpreter.stack:
-            obj = interpreter.stack.pop()
-            if isinstance(obj, MarkObject):
-                break
-            if i == 0:
-                values.append(obj)
-            elif i == 1:
-                keys.append(obj)
-            i = (i + 1) % 2
-        else:
-            raise InterpretationError("Exhausted the stack while searching for a MarkObject!")
-
-        if len(keys) != len(values):
+        items = interpreter.stack.pop_to_mark()
+        if len(items) % 2:
             raise ValueError(
-                f"Number of keys ({len(keys)}) and values ({len(values)}) for DICT do not match"
+                f"Number of keys ({len(items) // 2}) and values ({len(items) - len(items) // 2}) "
+                "for DICT do not match"
             )
 
-        interpreter.stack.append(ast.Dict(keys=list(reversed(keys)), values=list(reversed(values))))
+        interpreter.stack.append(ast.Dict(keys=items[0::2], values=items[1::2]))
 
 
 PickledSequence = Sequence[Pickled]
@@ -2717,16 +2700,8 @@ class List(Opcode):
     name = "LIST"
 
     def run(self, interpreter: Interpreter):
-        objs = []
-        while interpreter.stack:
-            obj = interpreter.stack.pop()
-            if isinstance(obj, MarkObject):
-                break
-            objs.append(obj)
-        else:
-            raise InterpretationError("Exhausted the stack while searching for a MarkObject!")
-
-        interpreter.stack.append(ast.List(elts=objs[::-1], ctx=ast.Load()))
+        objs = interpreter.stack.pop_to_mark()
+        interpreter.stack.append(ast.List(elts=objs, ctx=ast.Load()))
 
 
 class FrozenSet(StackSliceOpcode):

@@ -15,8 +15,10 @@ from fickling.fickle import (
     Append,
     BinGet,
     BinInt1,
+    BinPersId,
     BinPut,
     BinUnicode,
+    Build,
     Dup,
     EmptyDict,
     EmptyList,
@@ -28,6 +30,8 @@ from fickling.fickle import (
     InterpreterLimits,
     Mark,
     Memoize,
+    NewObj,
+    NoneOpcode,
     Pickled,
     Pop,
     Proto,
@@ -37,6 +41,7 @@ from fickling.fickle import (
     StackGlobal,
     Stop,
     Tuple,
+    TupleOne,
 )
 
 
@@ -86,6 +91,35 @@ AABfbW9kdWxlc3E2aAopUnE3WAUAAABfa2V5c3E4fXE5aANOc3VidS4="""
     @unparse_test(io.BytesIO(b'(cos\nsystem\nS"whoami"\no.'))
     def test_obj(self):
         """Tests the correctness of the OBJ opcode"""
+
+    def test_mark_consumed_as_a_value(self):
+        # CPython rejects these with "unexpected MARK found": a MARK is a boundary on the stack,
+        # not a value that an opcode can pop, peek at or memoize.
+        cases = {
+            "STOP": [Mark(), Stop()],
+            "TUPLE1": [Mark(), TupleOne(), Stop()],
+            "REDUCE": [ShortBinUnicode("f"), Mark(), Reduce(), Stop()],
+            "BUILD": [EmptyDict(), Mark(), Build(), Stop()],
+            "SETITEM": [EmptyDict(), Mark(), BinInt1(1), SetItem(), Stop()],
+            "NEWOBJ": [ShortBinUnicode("f"), Mark(), NewObj(), Stop()],
+            "BINPERSID": [Mark(), BinPersId(), Stop()],
+            "BINPUT": [Mark(), BinPut(0), Pop(), BinGet(0), Stop()],
+            "MEMOIZE": [Mark(), Memoize(), Pop(), BinGet(0), Stop()],
+        }
+        for name, opcodes in cases.items():
+            with self.subTest(name):
+                pickled = Pickled([Proto.create(4), *opcodes])
+
+                _ = pickled.ast
+                self.assertTrue(pickled.has_interpretation_error)
+                self.assertGreater(check_safety(pickled).severity, Severity.LIKELY_SAFE)
+
+    def test_pop_discards_a_mark(self):
+        # Like CPython, POP removes a MARK on top of the stack instead of failing.
+        pickled = Pickled([Proto.create(4), NoneOpcode(), Mark(), Pop(), Stop()])
+
+        self.assertFalse(pickled.has_interpretation_error)
+        self.assertEqual(unparse(pickled.ast).strip(), "result = None")
 
     # Based on the CTF challenge shared in https://github.com/trailofbits/fickling/issues/125.
     def test_stack_global_dynamic_import(self):
