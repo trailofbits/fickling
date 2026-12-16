@@ -2485,7 +2485,15 @@ class Append(Opcode):
 
     def run(self, interpreter: Interpreter):
         value = interpreter.stack.pop()
+        if not interpreter.stack:
+            raise InterpretationError("Stack was empty; expected a list-like object")
         list_obj = interpreter.stack[-1]
+        if isinstance(value, MarkObject):
+            raise InterpretationError(f"Expected a value on the stack, but instead found {value!r}")
+        if isinstance(list_obj, MarkObject):
+            raise InterpretationError(
+                f"Expected a list-like object on the stack, but instead found {list_obj!r}"
+            )
         if isinstance(list_obj, ast.List):
             if value is list_obj:
                 value = ast.List(elts=[ast.Constant(value=...)], ctx=ast.Load())
@@ -2495,8 +2503,14 @@ class Append(Opcode):
             # CPython's C unpickler uses extend([value]) even for a single APPEND.
             interpreter.mutate_bytearray(list_obj, "extend", [value])
         else:
-            raise InterpretationError(
-                f"Expected a list on the stack, but instead found {list_obj!r}"
+            if isinstance(list_obj, ast.Name):
+                target = list_obj
+            else:
+                interpreter.stack.pop()
+                target = ast.Name(interpreter.new_variable(list_obj), ast.Load())
+                interpreter.stack.append(target)
+            interpreter.module_body.append(
+                ast.Expr(ast.Call(ast.Attribute(target, "append", ast.Load()), [value], []))
             )
 
 
@@ -2504,7 +2518,13 @@ class Appends(StackSliceOpcode):
     name = "APPENDS"
 
     def run(self, interpreter: Interpreter, stack_slice: list[ast.expr]):
+        if not interpreter.stack:
+            raise InterpretationError("Stack was empty; expected a list-like object")
         list_obj = interpreter.stack[-1]
+        if isinstance(list_obj, MarkObject):
+            raise InterpretationError(
+                f"Expected a list-like object on the stack, but instead found {list_obj!r}"
+            )
         if isinstance(list_obj, ast.List):
             for i, elem in enumerate(stack_slice):
                 if elem is list_obj:
@@ -2514,8 +2534,20 @@ class Appends(StackSliceOpcode):
         elif interpreter.is_bytearray(list_obj):
             interpreter.mutate_bytearray(list_obj, "extend", stack_slice)
         else:
-            raise InterpretationError(
-                f"Expected a list on the stack, but instead found {list_obj!r}"
+            if isinstance(list_obj, ast.Name):
+                target = list_obj
+            else:
+                interpreter.stack.pop()
+                target = ast.Name(interpreter.new_variable(list_obj), ast.Load())
+                interpreter.stack.append(target)
+            interpreter.module_body.append(
+                ast.Expr(
+                    ast.Call(
+                        ast.Attribute(target, "extend", ast.Load()),
+                        [ast.List(list(stack_slice), ast.Load())],
+                        [],
+                    )
+                )
             )
 
 
