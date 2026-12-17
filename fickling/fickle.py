@@ -812,6 +812,10 @@ class ASTProperties(ast.NodeVisitor):
         if any("." in n.name for n in node.names):
             self.dotted_globals.append(node)
             return
+        # Calling an allowlisted builtin is as safe as importing it.
+        if node.module in BUILTIN_MODULE_NAMES:
+            self.likely_safe_imports |= {n.name for n in node.names if n.name in SAFE_BUILTINS}
+            return
         if (
             is_std_module(node.module)
             and not _has_private_stdlib_import(node)
