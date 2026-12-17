@@ -3,6 +3,7 @@ This test module checks against inputs that previously caused crashes
 """
 
 import io
+import pickle
 from ast import unparse
 from base64 import b64decode
 from functools import wraps
@@ -255,6 +256,28 @@ AABfbW9kdWxlc3E2aAopUnE3WAUAAABfa2V5c3E4fXE5aANOc3VidS4="""
         # Safety check should flag it
         results = check_safety(set_cycle)
         self.assertGreater(results.severity, Severity.LIKELY_SAFE)
+
+    @staticmethod
+    def nested_references(layers: int) -> Pickled:
+        """A list whose items are all the previous list: 10**layers strings once expanded."""
+        value = "lol"
+        for _ in range(layers):
+            value = [value] * 10
+        return Pickled.load(pickle.dumps(value, protocol=2))
+
+    def test_nested_references(self):
+        # Each layer is one memoized list and nine GETs of the layer below.
+        pickled = self.nested_references(40)
+        self.assertEqual(check_safety(pickled).severity, Severity.LIKELY_SAFE)
+
+    def test_call_with_nested_references(self):
+        nested = list(self.nested_references(40))[1:-1]  # without PROTO and STOP
+        pickled = Pickled(
+            [Proto(2), Global.create("example", "f"), Mark(), *nested, Tuple(), Reduce(), Stop()]
+        )
+        result = check_safety(pickled)
+        self.assertGreater(result.severity, Severity.LIKELY_SAFE)
+        self.assertIn("f(...)", [r.trigger for r in result.results])
 
 
 class TestOpcodeEncoding(TestCase):

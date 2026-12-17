@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
-from ast import Constant, Import, ImportFrom, unparse
+from ast import AST, Call, Constant, Import, ImportFrom, iter_child_nodes, unparse
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from enum import Enum
@@ -41,6 +41,35 @@ class AnalyzerMeta(type):
         if cls._DEFAULT_INSTANCE is None:
             cls._DEFAULT_INSTANCE = Analyzer(Analysis.ALL)
         return cls._DEFAULT_INSTANCE
+
+
+# Memo GETs let AST nodes share subtrees, so a small pickle can describe a value whose
+# source text grows exponentially. shorten_code() does not unparse nodes larger than this.
+MAX_UNPARSED_NODES = 10_000
+
+
+def _unparsed_size_exceeds(node: AST, limit: int) -> bool:
+    """Whether unparsing `node` visits more than `limit` nodes, counting every reference."""
+    sizes: dict[int, int] = {}
+    in_progress: set[int] = set()
+    pending: list[tuple[AST, bool]] = [(node, False)]
+    while pending:
+        current, children_done = pending.pop()
+        if id(current) in sizes:
+            continue
+        children = list(iter_child_nodes(current))
+        if not children_done:
+            if id(current) in in_progress:
+                return True  # A cycle: unparse() would never finish.
+            in_progress.add(id(current))
+            pending.append((current, True))
+            pending.extend((child, False) for child in children if id(child) not in sizes)
+            continue
+        size = 1 + sum(sizes.get(id(child), 0) for child in children)
+        if size > limit:
+            return True
+        sizes[id(current)] = size
+    return False
 
 
 class AnalysisContext:
@@ -89,6 +118,11 @@ class AnalysisContext:
         """Return a short, human-readable form of an AST node for use in
         analysis messages. Pure formatter — does not touch dedup state.
         """
+        if _unparsed_size_exceeds(ast_node, MAX_UNPARSED_NODES):
+            # unparse() would write out a shared subtree once per reference.
+            if isinstance(ast_node, Call):
+                return f"{self.shorten_code(ast_node.func)}(...)"
+            return "..."
         code = unparse(ast_node).strip()
         if len(code) > 32:
             cutoff = code.find("(")
