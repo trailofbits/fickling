@@ -6,7 +6,7 @@ from unittest import TestCase
 import fickling.fickle as op
 from fickling.analysis import Severity, check_safety
 from fickling.fickle import Pickled
-from test._helpers import stack_global_reference
+from test._helpers import stack_global_reference, triggers_for
 
 
 class TestAnalysis(TestCase):
@@ -37,8 +37,7 @@ class TestAnalysis(TestCase):
                     pickled = Pickled.load(pickle.dumps(defaultdict(factory), protocol=protocol))
                     result = check_safety(pickled)
                     self.assertNotIn("CallbackArguments", [r.analysis_name for r in result.results])
-                    if protocol == 4:
-                        self.assertEqual(result.severity, Severity.LIKELY_SAFE)
+                    self.assertEqual(result.severity, Severity.LIKELY_SAFE)
 
     def test_computed_factory(self):
         pickled = Pickled.load(pickle.dumps(defaultdict(partial(int)), protocol=4))
@@ -68,6 +67,35 @@ class TestAnalysis(TestCase):
             r for r in check_safety(pickled).results if r.analysis_name == "CallbackArguments"
         ]
         self.assertEqual([r.severity for r in findings], [Severity.POSSIBLY_UNSAFE])
+
+    # Protocols 0-2 write Python 2 names, which the unpickler maps back to Python 3 modules.
+    def test_python2_names_of_stdlib_modules(self):
+        for protocol in (0, 1, 2):
+            with self.subTest(protocol=protocol):
+                data = pickle.dumps(
+                    {"counts": defaultdict(int), "tags": defaultdict(list)}, protocol
+                )
+                self.assertIn(b"__builtin__", data)
+                result = check_safety(Pickled.load(data))
+                self.assertEqual(result.severity, Severity.LIKELY_SAFE)
+
+    def test_python2_names_of_unsafe_modules(self):
+        for module, name in (
+            ("cPickle", "loads"),
+            ("thread", "start_new_thread"),
+            ("SocketServer", "TCPServer"),
+            ("Tkinter", "Tk"),
+            ("__builtin__", "reduce"),
+        ):
+            with self.subTest(module=module):
+                pickled = Pickled([op.Global.create(module, name), op.Stop()])
+                result = check_safety(pickled)
+                self.assertEqual(result.severity, Severity.LIKELY_OVERTLY_MALICIOUS)
+                self.assertIn(f"from {module} import {name}", triggers_for(result, "UnsafeImports"))
+
+    def test_python2_name_of_private_stdlib_function(self):
+        pickled = Pickled([op.Global.create("copy_reg", "_slotnames"), op.Stop()])
+        self.assertGreater(check_safety(pickled).severity, Severity.LIKELY_SAFE)
 
     def test_file_opener_reference(self):
         pickled = Pickled([op.Global.create("codecs", "open"), op.Stop()])

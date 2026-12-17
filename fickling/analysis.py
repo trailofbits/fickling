@@ -24,6 +24,7 @@ from fickling.fickle import (
     Pickled,
     Proto,
     Put,
+    py3_import,
 )
 
 # Calls that are almost never legitimate in a pickle. These are matched against the
@@ -506,10 +507,11 @@ class OvertlyBadEvals(Analysis):
 class UnsafeImports(Analysis):
     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:
         for node in context.pickled.unsafe_imports():
+            canonical = py3_import(node)
             if (
-                isinstance(node, ImportFrom)
-                and node.module in BUILTIN_MODULE_NAMES
-                and all(n.name in SAFE_BUILTINS for n in node.names)
+                isinstance(canonical, ImportFrom)
+                and canonical.module in BUILTIN_MODULE_NAMES
+                and all(n.name in SAFE_BUILTINS for n in canonical.names)
             ):
                 continue
             shortened = context.shorten_code(node)
