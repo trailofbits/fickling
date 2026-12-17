@@ -58,6 +58,27 @@ class TestContextManager(unittest.TestCase):
                     self.assertIs(getattr(module, attr), outer_value)
         self.assert_entry_points_restored()
 
+    def test_out_of_order_exit(self):
+        """https://github.com/trailofbits/fickling/issues/361"""
+        first = fickling.check_safety()
+        second = fickling.check_safety()
+        first.__enter__()
+        second.__enter__()
+        first.__exit__(None, None, None)
+        with self.assertRaises(UnsafeFileError):
+            pickle.loads(blocked_pickle())
+        second.__exit__(None, None, None)
+        self.assert_entry_points_restored()
+
+    def test_reentered_context(self):
+        context = fickling.check_safety()
+        with context:
+            with context:
+                pass
+            with self.assertRaises(UnsafeFileError):
+                pickle.loads(blocked_pickle())
+        self.assert_entry_points_restored()
+
 
 if __name__ == "__main__":
     unittest.main()
