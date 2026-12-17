@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import _compat_pickle
 import ast
 import keyword
 import marshal
@@ -390,6 +391,32 @@ def import_name_components(node: ast.Import | ast.ImportFrom) -> Iterator[str]:
         yield from alias.name.split(".")
 
 
+def py3_global(module: str, name: str) -> tuple[str, str]:
+    """Return the (module, name) that CPython's unpickler imports for a GLOBAL.
+
+    For protocol 0-2 pickles, `pickle.Unpickler.find_class` (fix_imports=True, the
+    default) renames Python 2 spellings such as `__builtin__` and `copy_reg`, which
+    `pickle.dumps(..., protocol<3)` itself emits.
+    """
+    if (module, name) in _compat_pickle.NAME_MAPPING:
+        return _compat_pickle.NAME_MAPPING[(module, name)]
+    return _compat_pickle.IMPORT_MAPPING.get(module, module), name
+
+
+@overload
+def py3_import(node: ast.ImportFrom) -> ast.ImportFrom: ...
+@overload
+def py3_import(node: ast.Import | ast.ImportFrom) -> ast.Import | ast.ImportFrom: ...
+def py3_import(node: ast.Import | ast.ImportFrom) -> ast.Import | ast.ImportFrom:
+    """The import as Python 3 resolves it; unchanged unless it uses a Python 2 name."""
+    if not isinstance(node, ast.ImportFrom) or node.module is None or len(node.names) != 1:
+        return node
+    module, name = py3_global(node.module, node.names[0].name)
+    if (module, name) == (node.module, node.names[0].name):
+        return node
+    return ast.ImportFrom(module=module, names=[ast.alias(name)], level=0)
+
+
 def _is_unsafe_global(module: str, name: str) -> bool:
     # A package and its submodule can be split differently across the two
     # find_class() arguments (e.g. pkg + submodule.func). Compare the
@@ -418,7 +445,12 @@ def _is_allowed_private_import(node: ast.Import | ast.ImportFrom) -> bool:
 
 
 def _has_private_stdlib_import(node: ast.Import | ast.ImportFrom) -> bool:
-    if _is_allowed_private_import(node):
+    canonical = py3_import(node)
+    if canonical is not node and _has_private_stdlib_import(canonical):
+        return True
+    if _is_allowed_private_import(node) or (
+        canonical is not node and _is_allowed_private_import(canonical)
+    ):
         return False
     components = tuple(import_name_components(node))
     if any(is_private_or_dunder_stdlib_module(c) for c in components):
@@ -812,15 +844,20 @@ class ASTProperties(ast.NodeVisitor):
         if any("." in n.name for n in node.names):
             self.dotted_globals.append(node)
             return
+        canonical_module = py3_global(node.module, node.names[0].name)[0]
         if (
-            is_std_module(node.module)
+            is_std_module(canonical_module)
             and not _has_private_stdlib_import(node)
-            and not any(c in UNSAFE_IMPORTS for c in node.module.split("."))
+            and not any(
+                c in UNSAFE_IMPORTS for m in {node.module, canonical_module} for c in m.split(".")
+            )
         ):
             self.likely_safe_imports |= {
                 n.name
                 for n in node.names
-                if not _is_unsafe_global(node.module, n.name) and n.name not in UNSAFE_IMPORTS
+                if not _is_unsafe_global(node.module, n.name)
+                and not _is_unsafe_global(*py3_global(node.module, n.name))
+                and n.name not in UNSAFE_IMPORTS
             }
 
     def visit_Import(self, node: ast.Import):
@@ -1448,11 +1485,18 @@ on the Pickled object instead"""
 
     def unsafe_imports(self) -> Iterator[ast.Import | ast.ImportFrom]:
         for node in self.properties.imports:
-            unsafe_module = any(c in UNSAFE_IMPORTS for c in import_name_components(node))
+            canonical = py3_import(node)
+            unsafe_module = any(
+                c in UNSAFE_IMPORTS for n in {node, canonical} for c in import_name_components(n)
+            )
             unsafe_global = (
                 isinstance(node, ast.ImportFrom)
                 and node.module is not None
-                and any(_is_unsafe_global(node.module, n.name) for n in node.names)
+                and any(
+                    _is_unsafe_global(node.module, n.name)
+                    or _is_unsafe_global(*py3_global(node.module, n.name))
+                    for n in node.names
+                )
             )
             imports_eval = "eval" in (n.name for n in node.names)
             if unsafe_module or unsafe_global or imports_eval:
@@ -1463,7 +1507,9 @@ on the Pickled object instead"""
             if isinstance(node, ast.ImportFrom):
                 # from module import x - check if module is standard
                 # module can be None for relative imports (from . import x)
-                if node.module is None or not is_std_module(node.module):
+                if node.module is None or not is_std_module(
+                    py3_global(node.module, node.names[0].name)[0]
+                ):
                     yield node
             else:
                 # import x, y, z - check if any name is non-standard
