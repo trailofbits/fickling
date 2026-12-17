@@ -1,5 +1,6 @@
 import ast
 import pickle
+import pickletools
 from ast import unparse
 from collections import OrderedDict
 from contextlib import redirect_stdout
@@ -311,6 +312,16 @@ class TestInterpreter(TestCase):
             ]
         )
         self.assertEqual(1234, get_result(pickled))
+
+    def test_unicode_encoding(self):
+        # `fickling --create` and `Unicode.new()` store UTF-8 bytes; parsed opcodes hold a str.
+        for text in ("abc", "caf\xe9 \u2603 \U0001f600", "a\\u0041 \\ b", "x\ny\rz\x00\x1a"):
+            for arg in (text, text.encode("utf-8")):
+                with self.subTest(arg=arg):
+                    data = Pickled([fpickle.Unicode(arg), fpickle.Stop()]).dumps()
+                    self.assertEqual(data, pickletools.optimize(dumps(text, protocol=0)))
+                    for load in (loads, pickle._loads):
+                        self.assertEqual(load(data), text)
 
     def test_dumps(self):
         pickled = dumps([1, 2, 3, 4])
