@@ -1,10 +1,18 @@
+import io
 import marshal
+import os
 import pickle
 import struct
+import tempfile
+from collections import deque
+from contextlib import redirect_stdout
+from pathlib import Path
 from unittest import TestCase
 
 import fickling.fickle as op
 from fickling.analysis import Analyzer, Severity, UnsafeImportsML, check_safety
+from fickling.cli import main as cli_main
+from fickling.constants import EXIT_UNSAFE
 from fickling.fickle import Pickled
 from fickling.ml import MLAllowlist
 from test._helpers import stack_global_call, stack_global_reference, triggers_for
@@ -922,3 +930,31 @@ class TestStdlibGadgetCoverage(TestCase):
     def test_benign_neighbor_remains_allowed(self):
         pickled = stack_global_call("pathlib", "Path")
         self.assertEqual(check_safety(pickled).severity, Severity.LIKELY_SAFE)
+
+    def test_non_list_append_does_not_hide_subsequent_payload(self):
+        class Payload:
+            def __reduce__(self):
+                return (os.system, ("echo pwned",))
+
+        for items in ([1], [1, 2]):
+            with self.subTest(items=items):
+                raw = pickle.dumps([deque(items), Payload()], protocol=4)
+                pickled = Pickled.load(raw)
+                self.assertFalse(pickled.has_interpretation_error)
+
+                result = check_safety(pickled)
+                self.assertGreaterEqual(result.severity, Severity.LIKELY_OVERTLY_MALICIOUS)
+                unsafe_imports = triggers_for(result, "UnsafeImports")
+                self.assertTrue(
+                    any("system" in trigger for trigger in unsafe_imports),
+                    f"Expected system import in UnsafeImports triggers, got {unsafe_imports}",
+                )
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    pkl_path = Path(tmpdir) / "payload.pkl"
+                    pkl_path.write_bytes(raw)
+                    stdout = io.StringIO()
+                    with redirect_stdout(stdout):
+                        exit_code = cli_main(["fickling", "--check-safety", "-p", str(pkl_path)])
+                    self.assertEqual(exit_code, EXIT_UNSAFE)
+                    self.assertIn("system", stdout.getvalue())
