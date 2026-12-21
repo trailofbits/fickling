@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import sys
 from argparse import ArgumentParser
 from ast import unparse
@@ -10,6 +11,7 @@ from .analysis import Severity, check_safety
 from .constants import EXIT_CLEAN, EXIT_ERROR, EXIT_UNSAFE
 from .exception import ResourceExhaustionError
 from .loader import ScanResult, scan_file, scan_zip_archive
+from .non_pickle import identify_non_pickle_format, record_skip
 
 HF_RAW_PICKLE_EXTENSIONS = frozenset({".bin", ".pkl", ".pickle"})
 HF_ZIP_PICKLE_EXTENSIONS = frozenset({".pt", ".pth"})
@@ -309,7 +311,24 @@ def main(argv: list[str] | None = None) -> int:
         else:
             file = open(args.PICKLE_FILE, "rb")
         try:
-            stacked_pickled = fickle.StackedPickle.load(file, fail_on_decode_error=False)
+            if args.check_safety and args.inject is None:
+                data = file.read()
+                if isinstance(data, str):
+                    data = data.encode("utf-8", errors="surrogateescape")
+                not_pickle_format = identify_non_pickle_format(data)
+                if not_pickle_format is not None:
+                    print(
+                        f"Not a pickle (detected {not_pickle_format}); skipped. "
+                        "This says nothing about whether the file is safe to use in "
+                        "other ways."
+                    )
+                    if args.json_output:
+                        record_skip(args.json_output, not_pickle_format)
+                    return EXIT_CLEAN
+                source = io.BytesIO(data)
+            else:
+                source = file
+            stacked_pickled = fickle.StackedPickle.load(source, fail_on_decode_error=False)
         except fickle.PickleDecodeError as e:
             sys.stderr.write(f"Fickling failed to parse this pickle file. Error: {e!s}\n")
             if args.check_safety:
