@@ -6,6 +6,7 @@ from ast import Constant, Import, ImportFrom, unparse
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from enum import Enum
+from io import BytesIO
 from typing import ClassVar
 
 from fickling.exception import ResourceExhaustionError
@@ -25,6 +26,7 @@ from fickling.fickle import (
     Proto,
     Put,
 )
+from fickling.non_pickle import identify_non_pickle_format
 
 # Calls that are almost never legitimate in a pickle. These are matched against the
 # unparsed call expression, so the opening parenthesis is part of every entry.
@@ -735,7 +737,18 @@ def check_safety(
 
 
 def is_likely_safe(filepath: str):
+    """Return True if the file is safe to unpickle.
+
+    Files that strictly match a known non-pickle format (JSON, safetensors, GGUF, ONNX) also
+    return True: nothing in them can run as pickle, but they were not analysed as one.
+    """
     with open(filepath, "rb") as f:
+        data = f.read()
+    if identify_non_pickle_format(data) is not None:
+        # Strictly a different format and nothing a pickle loader would run, so there is no
+        # pickle here to be unsafe.
+        return True
+    with BytesIO(data) as f:
         pickled = Pickled.load(f, fail_on_decode_error=False)
         if pickled.has_invalid_opcode:
             # Invalid pickle file, likely not safe

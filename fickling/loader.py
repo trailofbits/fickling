@@ -7,6 +7,7 @@ from pathlib import PurePosixPath
 from fickling.analysis import AnalysisResults, Severity, check_safety
 from fickling.exception import UnsafeFileError
 from fickling.fickle import Pickled, PickleDecodeError, StackedPickle
+from fickling.non_pickle import identify_non_pickle_format, record_skip
 
 
 class RelaxedZipFile(zipfile.ZipFile):
@@ -115,11 +116,15 @@ class ScanResult:
         severity: Severity,
         results: list[AnalysisResults],
         errors: list[str],
+        not_pickle_format: str | None = None,
     ):
         self.filepath = filepath
         self.severity = severity
         self.results = results
         self.errors = errors
+        # Set (e.g. "safetensors") when the file is a recognised non-pickle format and was
+        # skipped rather than analysed. The severity then says nothing about the file's contents.
+        self.not_pickle_format = not_pickle_format
 
     @property
     def is_safe(self) -> bool:
@@ -241,6 +246,18 @@ def _scan_bytes(
     results: list[AnalysisResults] = []
     errors: list[str] = []
     overall_severity = Severity.LIKELY_SAFE
+
+    not_pickle_format = identify_non_pickle_format(data)
+    if not_pickle_format is not None:
+        if json_output_path:
+            record_skip(json_output_path, not_pickle_format)
+        return ScanResult(
+            filepath=name,
+            severity=overall_severity,
+            results=results,
+            errors=errors,
+            not_pickle_format=not_pickle_format,
+        )
 
     try:
         stacked = StackedPickle.load(BytesIO(data), fail_on_decode_error=not graceful)
