@@ -147,6 +147,11 @@ def _scan_huggingface(
 
         for result in file_results:
             if print_results:
+                if result.not_pickle_format is not None:
+                    print(
+                        f"    {result.filepath}: not a pickle "
+                        f"(detected {result.not_pickle_format}); skipped"
+                    )
                 for ar in result.results:
                     result_str = ar.to_string()
                     if result_str:

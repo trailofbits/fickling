@@ -11,12 +11,18 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 from fickling import scan_file
 from fickling.analysis import Severity, is_likely_safe
+from fickling.cli import main
 from fickling.fickle import EmptyPickleError
-from fickling.non_pickle import _pickle_decoding_is_inert, identify_non_pickle_format
+from fickling.non_pickle import (
+    _is_safetensors,
+    _pickle_decoding_is_inert,
+    identify_non_pickle_format,
+)
 from test._helpers import blocked_pickle
 
 
@@ -140,6 +146,22 @@ class TestNonPickleFormats(NonPickleFixtureCase):
                 run(str(out))
                 self.assertEqual(json.loads(out.read_text())["not_pickle_format"], "GGUF")
 
+    def test_huggingface_scan_reports_the_skip(self):
+        path = self.write("config.bin", GOOD_FIXTURES["JSON"])
+        api = mock.Mock()
+        api.repo_info.return_value.siblings = [SimpleNamespace(rfilename="config.bin")]
+        hub = ModuleType("huggingface_hub")
+        hub.HfApi = mock.Mock(return_value=api)
+        hub.hf_hub_download = mock.Mock(return_value=path)
+        out = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"huggingface_hub": hub}),
+            contextlib.redirect_stdout(out),
+        ):
+            code = main(["fickling", "--huggingface", "org/repo", "--print-results"])
+        self.assertEqual(code, 0)
+        self.assertIn("not a pickle (detected JSON); skipped", out.getvalue())
+
 
 class TestStillAlarming(NonPickleFixtureCase):
     """Anything that is not a strict match keeps the previous behaviour."""
@@ -195,7 +217,16 @@ class TestStillAlarming(NonPickleFixtureCase):
         self.assertIsNone(identify_non_pickle_format(b"\x93NUMPY\x01\x00v\x00{'descr': '|O'}"))
 
 
-class TestBothConditionsRequired(unittest.TestCase):
+class TestBothConditionsRequired(NonPickleFixtureCase):
+    def test_valid_safetensors_without_inert_decoding_is_still_suspicious(self):
+        # The file starts with its header length. 80 is also the opcode PERSID ("P").
+        header = b'{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}'.ljust(80)
+        data = struct.pack("<Q", len(header)) + header + b"\0" * 8
+        self.assertTrue(_is_safetensors(data))
+        result = scan_file(self.write("model.safetensors", data), graceful=True)
+        self.assertIsNone(result.not_pickle_format)
+        self.assertGreaterEqual(result.severity, Severity.SUSPICIOUS)
+
     def test_format_match_without_inert_decoding(self):
         with mock.patch(
             "fickling.non_pickle._pickle_decoding_is_inert", return_value=False
