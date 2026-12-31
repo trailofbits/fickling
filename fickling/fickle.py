@@ -644,22 +644,14 @@ class NoOp(Opcode):
         pass
 
 
-def raw_unicode_escape(byte_string: bytes) -> str:
-    s = []
-    for b in byte_string:
-        if 32 <= b <= 128:
-            # this is printable ASCII
-            s.append(chr(b))
-        elif b == ord("\n"):
-            s.append("\\n")
-        elif b == ord("\r"):
-            s.append("\\r")
-        elif b == ord("\\"):
-            s.append("\\\\")
-        else:
-            s.append(f"\\u{b:04x}")
-    s.append("\n")
-    return "".join(s)
+def raw_unicode_escape(text: str | bytes) -> bytes:
+    """Encode a UNICODE opcode argument (bytes are UTF-8 text) as CPython's pickler does."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8")
+    # The codec escapes none of these, but a newline ends the argument and "\u" starts an escape.
+    for char in "\\\0\n\r\x1a":
+        text = text.replace(char, f"\\u{ord(char):04x}")
+    return text.encode("raw-unicode-escape") + b"\n"
 
 
 class ConstantOpcode(Opcode):
@@ -2155,7 +2147,7 @@ class Unicode(ConstantOpcode):
         return obj.encode("utf-8")
 
     def encode_body(self) -> bytes:
-        return raw_unicode_escape(self.arg).encode("utf-8")
+        return raw_unicode_escape(self.arg)
 
 
 class String(ConstantOpcode):
