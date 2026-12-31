@@ -378,6 +378,7 @@ class TestBypasses(TestCase):
         # Should not have UnsafeImports or UnsafeImportsML result for safe builtins
         self.assertFalse(triggers_for(res, "UnsafeImports"))
         self.assertFalse(triggers_for(res, "UnsafeImportsML"))
+        self.assertEqual(res.severity, Severity.LIKELY_SAFE)
 
     def test_safe_builtin_dict_not_flagged(self):
         """Safe builtin dict() should not be flagged as malicious."""
@@ -392,6 +393,31 @@ class TestBypasses(TestCase):
         res = check_safety(pickled)
         self.assertFalse(triggers_for(res, "UnsafeImports"))
         self.assertFalse(triggers_for(res, "UnsafeImportsML"))
+        self.assertEqual(res.severity, Severity.LIKELY_SAFE)
+
+    def test_values_rebuilt_by_safe_builtins(self):
+        """pickle rebuilds these values by calling an allowlisted builtin."""
+        for value in (1 + 2j, slice(1, 2), range(3), bytearray(b"x")):
+            with self.subTest(value=value):
+                res = check_safety(Pickled.load(pickle.dumps(value, protocol=4)))
+                self.assertEqual(res.severity, Severity.LIKELY_SAFE)
+
+    def test_safe_builtin_with_unsafe_callback(self):
+        """A safe builtin does not clear the callable it is given."""
+        pickled = Pickled(
+            [
+                op.Global("builtins map"),
+                op.Global("os system"),
+                op.String("id"),
+                op.TupleOne(),
+                op.TupleTwo(),
+                op.Reduce(),
+                op.Stop(),
+            ]
+        )
+        res = check_safety(pickled)
+        self.assertEqual(res.severity, Severity.LIKELY_OVERTLY_MALICIOUS)
+        self.assertIn("from os import system", triggers_for(res, "UnsafeImports"))
 
     def test_unsafe_builtins_still_flagged(self):
         """Dangerous builtins like getattr, __import__ must still be flagged."""
