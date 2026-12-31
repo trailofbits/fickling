@@ -2750,11 +2750,7 @@ class Dup(Opcode):
     name = "DUP"
 
     def run(self, interpreter: Interpreter):
-        stack_len = len(interpreter.stack)
-        if stack_len == 0:
-            raise IndexError(
-                f"Opcode {self.opcode!s} \
-                attempted to duplicate the topmost entry on the stack, but it is empty"
-            )
-        obj = interpreter.stack[stack_len - 1]
-        interpreter.stack.append(obj)
+        # Like CPython, a MARK is not a value that DUP can copy.
+        if not interpreter.stack or isinstance(interpreter.stack[-1], MarkObject):
+            raise InterpretationError("DUP found no value on top of the stack to duplicate")
+        interpreter.stack.append(interpreter.stack[-1])
