@@ -2163,7 +2163,8 @@ class String(ConstantOpcode):
     priority = Unicode.priority + 1
 
     def encode_body(self) -> bytes:
-        return repr(self.arg).encode("utf-8")
+        # Python 2's pickler wrote repr(str), which a bytes repr without its "b" prefix matches.
+        return repr(self.arg.encode("latin-1"))[1:].encode("ascii") + b"\n"
 
     @classmethod
     def validate(cls, obj):
@@ -2553,7 +2554,7 @@ class ShortBinString(DynamicLength, ConstantOpcode):
     length_bytes = 1
 
     def encode_body(self) -> bytes:
-        return repr(self.arg).encode("utf-8")
+        return self.arg.encode("latin-1")
 
     @classmethod
     def validate(cls, obj):
@@ -2569,7 +2570,7 @@ class BinString(DynamicLength, ConstantOpcode):
     signed = True
 
     def encode_body(self) -> bytes:
-        return repr(self.arg).encode("utf-8")
+        return self.arg.encode("latin-1")
 
     @classmethod
     def validate(cls, obj):
