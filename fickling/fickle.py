@@ -1622,11 +1622,20 @@ class Interpreter:
             self.run()
         used: set[str] = set()
         assignments: dict[str, ast.Assign] = {}
+        # Memo GETs make statements share subtrees, so walk each node once:
+        # ast.walk would revisit a shared subtree every time it is referenced.
+        visited: set[int] = set()
 
         def record_uses(node: ast.AST) -> None:
-            for child in ast.walk(node):
+            pending = [node]
+            while pending:
+                child = pending.pop()
+                if id(child) in visited:
+                    continue
+                visited.add(id(child))
                 if isinstance(child, ast.Name):
                     used.add(child.id)
+                pending.extend(ast.iter_child_nodes(child))
 
         for statement in self.module_body:
             if isinstance(statement, ast.Assign):
