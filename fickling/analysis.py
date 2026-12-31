@@ -24,6 +24,7 @@ from fickling.fickle import (
     Pickled,
     Proto,
     Put,
+    StackedPickle,
 )
 
 # Calls that are almost never legitimate in a pickle. These are matched against the
@@ -735,9 +736,14 @@ def check_safety(
 
 
 def is_likely_safe(filepath: str):
+    # Every stacked pickle is checked: unpickling the file again from its offset runs the
+    # later streams too, and the CLI and the loader read them all.
     with open(filepath, "rb") as f:
-        pickled = Pickled.load(f, fail_on_decode_error=False)
+        stacked = StackedPickle.load(f, fail_on_decode_error=False)
+    for pickled in stacked:
         if pickled.has_invalid_opcode:
             # Invalid pickle file, likely not safe
             return False
-        return check_safety(pickled).severity == Severity.LIKELY_SAFE
+        if check_safety(pickled).severity != Severity.LIKELY_SAFE:
+            return False
+    return True

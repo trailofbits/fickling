@@ -1,10 +1,12 @@
 import marshal
 import pickle
 import struct
+import tempfile
+from pathlib import Path
 from unittest import TestCase
 
 import fickling.fickle as op
-from fickling.analysis import Analyzer, Severity, UnsafeImportsML, check_safety
+from fickling.analysis import Analyzer, Severity, UnsafeImportsML, check_safety, is_likely_safe
 from fickling.fickle import Pickled
 from fickling.ml import MLAllowlist
 from test._helpers import stack_global_call, stack_global_reference, triggers_for
@@ -922,3 +924,21 @@ class TestStdlibGadgetCoverage(TestCase):
     def test_benign_neighbor_remains_allowed(self):
         pickled = stack_global_call("pathlib", "Path")
         self.assertEqual(check_safety(pickled).severity, Severity.LIKELY_SAFE)
+
+    # https://github.com/trailofbits/fickling/issues/346
+    def test_is_likely_safe_checks_every_stacked_pickle(self):
+        malicious = Pickled(
+            [
+                op.Proto.create(4),
+                op.ShortBinUnicode("os"),
+                op.ShortBinUnicode("system"),
+                op.StackGlobal(),
+                op.Stop(),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "stacked.pkl"
+            path.write_bytes(pickle.dumps({"label": 1}) + malicious.dumps())
+            self.assertFalse(is_likely_safe(str(path)))
+            path.write_bytes(pickle.dumps({"label": 1}) + pickle.dumps([1, 2]))
+            self.assertTrue(is_likely_safe(str(path)))
