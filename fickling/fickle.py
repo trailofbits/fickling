@@ -53,6 +53,10 @@ class InterpreterLimits:
 # Default limits instance (frozen, so safe as a global singleton)
 DEFAULT_INTERPRETER_LIMITS = InterpreterLimits()
 
+# Most str/bytes/int payload, counted once per reference, that memo reuse may expand to
+# and still be considered harmless
+MAX_FLAT_REUSE_PAYLOAD = 10_000_000
+
 
 OpcodeSequence = MutableSequence["Opcode"]
 GenericSequence = Sequence[T]
@@ -893,6 +897,7 @@ class Pickled(OpcodeSequence):
         self._has_invalid_opcode: bool = has_invalid_opcode
         # Whether the pickle contains cyclic references
         self._has_cycles: bool = False
+        self._has_flat_reuse: bool = False
         self._has_interpretation_error: bool = False
         self._has_resource_exhaustion: bool = False
 
@@ -1478,12 +1483,14 @@ on the Pickled object instead"""
     @property
     def ast(self) -> ast.Module:
         if self._ast is None:
+            self._has_flat_reuse = False
             try:
                 interpreter = Interpreter(self)
                 self._global_origins = interpreter.global_origins
                 self._literal_nodes = interpreter.literal_nodes
                 self._ast = interpreter.to_ast()
                 self._has_cycles = interpreter._has_cycle
+                self._has_flat_reuse = interpreter._has_flat_reuse
             except InterpretationError as e:
                 self._has_interpretation_error = True
                 sys.stderr.write(
@@ -1505,6 +1512,15 @@ on the Pickled object instead"""
         """Check if the pickle contains cyclic references."""
         _ = self.ast  # Ensure interpretation ran
         return self._has_cycles
+
+    @property
+    def has_flat_reuse(self) -> bool:
+        """Check if memo reuse provably repeats only constants, so that it cannot expand."""
+        try:
+            _ = self.ast  # Ensure interpretation ran
+        except Exception:  # noqa: BLE001
+            return False
+        return self._has_flat_reuse
 
     @property
     def nb_opcodes(self) -> int:
@@ -1607,6 +1623,13 @@ class Interpreter:
         self._opcode_count: int = 0
         self._get_count: int = 0
         self._put_count: int = 0
+        # The first GET/PUT ratio over the limit, which is only an error if reuse is not flat
+        self._exceeded_ratio: int | None = None
+        self._has_flat_reuse: bool = False
+        # Whether the result omits something that the pickle built or referenced
+        self._has_untracked_value: bool = False
+        # Empty dicts that SETITEM(S) replaced with a new node; the memo still has the old one
+        self._replaced_dicts: set[ast.Dict] = set()
 
     @property
     def next_variable_id(self) -> int:
@@ -1674,6 +1697,10 @@ class Interpreter:
             # we finished running the program
             finished = True
         if finished:
+            if self._exceeded_ratio is not None or self._get_count > self._put_count:
+                self._has_flat_reuse = self._is_reuse_flat()
+            if self._exceeded_ratio is not None and not self._has_flat_reuse:
+                raise ExpansionAttackError(self.limits.max_get_ratio, self._exceeded_ratio)
             for i, stmt in enumerate(self.module_body):
                 stmt.lineno = stmt.end_lineno = i + 1
                 stmt.col_offset = 0
@@ -1681,8 +1708,14 @@ class Interpreter:
             raise StopIteration()
         self._opcode_count += 1
         self.stack.opcode = opcode
-        opcode.run(self)
-        self._check_limits()
+        try:
+            opcode.run(self)
+            self._check_limits()
+        except Exception as e:
+            if self._exceeded_ratio is None:
+                raise
+            # A later failure must not hide that the ratio was already exceeded
+            raise ExpansionAttackError(self.limits.max_get_ratio, self._exceeded_ratio) from e
         return opcode
 
     def _check_limits(self) -> None:
@@ -1696,10 +1729,61 @@ class Interpreter:
         if len(self.memory) > self.limits.max_memo_size:
             raise ResourceExhaustionError("memo_size", self.limits.max_memo_size, len(self.memory))
         # Check for suspicious GET/PUT ratio (expansion attack indicator)
-        if self._put_count > 0:
+        # This is only recorded here; step() raises at the end unless the reuse was flat
+        if self._put_count > 0 and self._exceeded_ratio is None:
             ratio = self._get_count / self._put_count
             if ratio > self.limits.max_get_ratio:
-                raise ExpansionAttackError(self.limits.max_get_ratio, round(ratio))
+                self._exceeded_ratio = round(ratio)
+
+    def _is_reuse_flat(self) -> bool:
+        """Check that the result is a tree of plain containers that shares only constants.
+
+        This clears a high GET/PUT ratio, so anything that cannot be measured is not flat.
+        """
+        if (
+            self._has_cycle
+            or self._has_untracked_value
+            or len(self.module_body) != 1
+            or not all(isinstance(item, ast.Constant) for item in self.stack)
+        ):
+            return False
+        result = self.module_body[0]
+        if not isinstance(result, ast.Assign):
+            return False
+        target = result.targets[0]
+        if not isinstance(target, ast.Name) or target.id != self.result_variable:
+            return False  # there was no STOP
+        payload = 0
+        seen: set[ast.expr] = set()
+        pending: list[ast.expr | None] = [result.value]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, ast.Constant):
+                if isinstance(node.value, str | bytes):
+                    payload += len(node.value)
+                elif isinstance(node.value, int):
+                    payload += node.value.bit_length() // 8
+                elif node.value is not None and not isinstance(node.value, float):
+                    return False
+                if payload > MAX_FLAT_REUSE_PAYLOAD:
+                    return False
+                continue
+            # Revisiting a container means that it is shared or part of a cycle
+            if (
+                not isinstance(node, ast.List | ast.Tuple | ast.Set | ast.Dict)
+                or node in seen
+                or node in self._replaced_dicts
+            ):
+                return False
+            seen.add(node)
+            pending.extend([*node.keys, *node.values] if isinstance(node, ast.Dict) else node.elts)
+        return True
+
+    def track_replaced_dict(self, target: ast.Dict) -> None:
+        """Track an empty dict whose memoized node no longer reflects its contents."""
+        if target in self._replaced_dicts:
+            self._has_untracked_value = True
+        self._replaced_dicts.add(target)
 
     def track_get(self) -> None:
         """Track a GET operation for DoS protection."""
@@ -2071,7 +2155,8 @@ class Pop(Opcode):
     name = "POP"
 
     def run(self, interpreter: Interpreter):
-        interpreter.stack.pop()
+        if not isinstance(interpreter.stack.pop(), ast.Constant):
+            interpreter._has_untracked_value = True
 
 
 class PopMark(Opcode):
@@ -2086,6 +2171,8 @@ class PopMark(Opcode):
             objs.append(obj)
         else:
             raise InterpretationError("Exhausted the stack while searching for a MarkObject!")
+        if not all(isinstance(obj, ast.Constant) for obj in objs):
+            interpreter._has_untracked_value = True
         return objs
 
 
@@ -2285,6 +2372,7 @@ class BinGet(Opcode):
                 f"Warning: malformed pickle file. BINGET references non-existent memo key {self.arg}; "
                 f"using placeholder None value to continue analysis\n"
             )
+            interpreter._has_untracked_value = True
             interpreter.stack.append(ast.Constant(value=None))
         else:
             interpreter.stack.append(interpreter.memory[self.arg])
@@ -2304,6 +2392,7 @@ class LongBinGet(Opcode):
                 f"Warning: malformed pickle file. LONG_BINGET references non-existent memo key {self.arg}; "
                 f"using placeholder None value to continue analysis\n"
             )
+            interpreter._has_untracked_value = True
             interpreter.stack.append(ast.Constant(value=None))
         else:
             interpreter.stack.append(interpreter.memory[self.arg])
@@ -2323,6 +2412,7 @@ class Get(Opcode):
                 f"Warning: malformed pickle file. BINGET references non-existent memo key {self.memo_id}; "
                 f"using placeholder None value to continue analysis\n"
             )
+            interpreter._has_untracked_value = True
             interpreter.stack.append(ast.Constant(value=None))
         else:
             interpreter.stack.append(interpreter.memory[self.memo_id])
@@ -2347,6 +2437,8 @@ class SetItems(StackSliceOpcode):
                 interpreter.mutate_bytearray(target, "__setitem__", stack_slice[i : i + 2])
             interpreter.stack.append(target)
             return
+        if len(stack_slice) % 2:
+            interpreter._has_untracked_value = True  # zip() drops the unpaired key
         update_dict_keys = []
         update_dict_values = []
         for key, value in zip(stack_slice[::2], stack_slice[1::2], strict=False):
@@ -2360,6 +2452,7 @@ class SetItems(StackSliceOpcode):
             update_dict_values.append(value)
         if isinstance(target, ast.Dict) and not target.keys:
             # the dict is empty, so add a new one
+            interpreter.track_replaced_dict(target)
             interpreter.stack.append(ast.Dict(keys=update_dict_keys, values=update_dict_values))
         else:
             interpreter.forget_possibly_modified_dicts()
@@ -2400,6 +2493,7 @@ class SetItem(Opcode):
             interpreter._has_cycle = True
         if isinstance(target, ast.Dict) and not target.keys:
             # the dict is empty, so add a new one
+            interpreter.track_replaced_dict(target)
             interpreter.stack.append(ast.Dict(keys=[key], values=[value]))
         else:
             dict_name = interpreter.new_variable(target)
