@@ -52,3 +52,9 @@ class TestLoadsAPI(unittest.TestCase):
             blocked_pickle(), max_acceptable_severity=Severity.LIKELY_OVERTLY_MALICIOUS
         )
         self.assertEqual(loaded_data, 0)
+
+    def test_loads_repeated_labels(self):
+        """Test that fickling.loads() accepts flat data that reuses a few memoized strings"""
+        names = ["cat", "dog", "bird"]
+        value = {"labels": [names[i % 3] for i in range(10_000)]}
+        self.assertEqual(fickling.loads(pickle.dumps(value)), value)
