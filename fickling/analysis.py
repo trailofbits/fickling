@@ -6,7 +6,7 @@ from ast import Constant, Import, ImportFrom, unparse
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from enum import Enum
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from fickling.exception import ResourceExhaustionError
 from fickling.fickle import (
@@ -673,6 +673,10 @@ class ExpansionAttackAnalysis(Analysis):
         yield from findings
 
 
+def _sarif_level_rank(level: str) -> int:
+    return {"note": 0, "warning": 1, "error": 2}[level]
+
+
 class AnalysisResults:
     def __init__(self, pickled: Pickled, results: Iterable[AnalysisResult]):
         self.pickled: Pickled = pickled
@@ -699,6 +703,88 @@ class AnalysisResults:
         return "\n".join(str(r) for r in self.results if verbosity <= r.severity)
 
     __str__ = to_string
+
+    # SARIF only has note/warning/error levels, so adjacent fickling
+    # severities share a level; the original severity is preserved in
+    # each result's properties.
+    _SARIF_LEVELS: ClassVar[dict[Severity, str]] = {
+        Severity.LIKELY_SAFE: "note",
+        Severity.POSSIBLY_UNSAFE: "note",
+        Severity.SUSPICIOUS: "warning",
+        Severity.LIKELY_UNSAFE: "warning",
+        Severity.LIKELY_OVERTLY_MALICIOUS: "error",
+        Severity.OVERTLY_MALICIOUS: "error",
+    }
+
+    def to_sarif(self, artifact_uri: str | None = None) -> dict[str, Any]:
+        """Return these results as a SARIF 2.1.0 log dictionary.
+
+        The dictionary uses only the standard library and can be passed
+        to ``json.dump`` for CI systems and GitHub Code Scanning. Pass
+        ``artifact_uri`` (for example, the scanned file's path relative
+        to the repository root) to attach a location to every result;
+        code-scanning uploaders generally require one. A result with no
+        findings produces an empty ``results`` list.
+        """
+        rules: dict[str, dict[str, Any]] = {}
+        sarif_results: list[dict[str, Any]] = []
+        for result in self.results:
+            rule_id = result.analysis_name or "FicklingAnalysis"
+            level = self._SARIF_LEVELS[result.severity]
+            rule = rules.get(rule_id)
+            if rule is None:
+                rules[rule_id] = {
+                    "id": rule_id,
+                    "name": rule_id,
+                    "shortDescription": {"text": f"Fickling analysis: {rule_id}"},
+                    "defaultConfiguration": {"level": level},
+                }
+            elif _sarif_level_rank(level) > _sarif_level_rank(
+                rule["defaultConfiguration"]["level"]
+            ):
+                rule["defaultConfiguration"]["level"] = level
+
+            properties: dict[str, Any] = {"severity": result.severity.name}
+            if result.trigger:
+                properties["trigger"] = result.trigger
+            sarif_result: dict[str, Any] = {
+                "ruleId": rule_id,
+                "level": level,
+                "message": {"text": str(result)},
+                "properties": properties,
+            }
+            if artifact_uri is not None:
+                sarif_result["locations"] = [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": artifact_uri},
+                            "region": {"startLine": 1},
+                        }
+                    }
+                ]
+            sarif_results.append(sarif_result)
+
+        driver: dict[str, Any] = {
+            "name": "fickling",
+            "informationUri": "https://github.com/trailofbits/fickling",
+            "rules": list(rules.values()),
+        }
+        try:
+            from importlib.metadata import PackageNotFoundError, version
+
+            driver["semanticVersion"] = version("fickling")
+        except PackageNotFoundError:
+            pass
+        return {
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [
+                {
+                    "tool": {"driver": driver},
+                    "results": sarif_results,
+                }
+            ],
+        }
 
     def to_dict(self, verbosity: Severity = Severity.POSSIBLY_UNSAFE):
         analysis_message = self.to_string(verbosity)
