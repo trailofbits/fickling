@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import pickletools
 from abc import ABC, abstractmethod
 from ast import Constant, Import, ImportFrom, unparse
 from collections import defaultdict
@@ -671,6 +672,137 @@ class ExpansionAttackAnalysis(Analysis):
                 finding.severity = max(finding.severity, Severity.LIKELY_UNSAFE)
 
         yield from findings
+
+
+_OPCODE_INFO: dict[str, pickletools.OpcodeInfo] = {info.name: info for info in pickletools.opcodes}
+# Opcodes that add references to an object already on the stack and leave it there
+_MUTATING_OPCODES = frozenset({"APPEND", "APPENDS", "SETITEM", "SETITEMS", "ADDITEMS", "BUILD"})
+
+
+def _object_graph(pickled: Pickled) -> tuple[list[list[int]], int] | None:
+    """Follow the stack and memo to find the objects that each object references.
+
+    Objects are numbered in the order they are created. Returns the references of every
+    object and the number of the result, or None if the unpickler would reject the opcodes.
+    """
+    references: list[list[int]] = []
+    stack: list[int] = []
+    marks: list[int] = []  # The stack height at each MARK
+    memo: dict[int, int] = {}
+    for opcode in pickled:
+        name = opcode.name
+        floor = marks[-1] if marks else 0
+        if name == "MARK":
+            marks.append(len(stack))
+            continue
+        if isinstance(opcode, BinGet | LongBinGet | Get):
+            if opcode.arg not in memo:
+                return None
+            stack.append(memo[opcode.arg])
+            continue
+        if name == "POP" and marks and len(stack) == floor:
+            marks.pop()  # With nothing above the mark, POP discards the mark
+            continue
+        if name == "STOP" or isinstance(opcode, BinPut | LongBinPut | Put | Memoize | Dup):
+            if len(stack) == floor:
+                return None
+            if name == "STOP":
+                return references, stack[-1]
+            if isinstance(opcode, Dup):
+                stack.append(stack[-1])
+            else:
+                memo[len(memo) if isinstance(opcode, Memoize) else opcode.arg] = stack[-1]
+            continue
+        info = _OPCODE_INFO.get(name)
+        if info is None:
+            return None
+        if pickletools.markobject in info.stack_before:
+            if not marks:
+                return None
+            top = marks.pop()
+            floor = marks[-1] if marks else 0
+            below = info.stack_before.index(pickletools.markobject)
+        else:
+            top = len(stack)
+            below = len(info.stack_before)
+        if top - below < floor:
+            return None
+        popped = stack[top - below :]
+        del stack[top - below :]
+        if name in _MUTATING_OPCODES:
+            references[popped[0]].extend(popped[1:])
+            stack.append(popped[0])
+        elif info.stack_after:
+            stack.append(len(references))
+            references.append(popped)
+    return None
+
+
+def _expanded_size_exceeds(pickled: Pickled, limit: int) -> bool:
+    """Whether a full traversal of the unpickled value visits more than `limit` objects.
+
+    Memo references let one object appear many times in a value, so a small pickle can
+    build a value whose traversal (by json.dumps() or repr(), for example) grows
+    exponentially. Each object is sized once, as 1 plus the sizes of the objects that it
+    references, and the walk stops once the size exceeds `limit`. A reference back to an
+    object that is still being sized closes a cycle and counts 0, so a cycle alone is not
+    an expansion. Opcodes that the unpickler would reject are not measured.
+    """
+    graph = _object_graph(pickled)
+    if graph is None:
+        return False
+    references, root = graph
+    sizes = [0] * len(references)
+    state = bytearray(len(references))  # 0: not visited, 1: being sized, 2: sized
+    pending = [root]
+    while pending:
+        node = pending[-1]
+        if state[node] == 0:
+            state[node] = 1
+            pending.extend(child for child in references[node] if state[child] == 0)
+            continue
+        pending.pop()
+        if state[node] == 1:
+            state[node] = 2
+            sizes[node] = 1 + sum(sizes[child] for child in references[node])
+            if sizes[node] > limit:
+                return True
+    return False
+
+
+class ExpandedSizeAnalysis(Analysis):
+    """Detects pickles whose value is exponentially larger than the pickle itself.
+
+    Nesting memoized values does not need a high GET/PUT ratio: 10 layers that each
+    reference the layer below 10 times build about 10**10 objects from about 130 opcodes,
+    at a ratio of 9:1. A value is flagged only if it exceeds both thresholds, so that small
+    shared structures and large pickles with ordinary sharing are not.
+    """
+
+    DEFAULT_MAX_EXPANDED_SIZE = 100_000_000  # Objects visited by a full traversal
+    DEFAULT_MAX_EXPANSION_FACTOR = 1_000  # Objects visited per opcode
+
+    def __init__(
+        self,
+        *,
+        max_expanded_size: int = DEFAULT_MAX_EXPANDED_SIZE,
+        max_expansion_factor: int = DEFAULT_MAX_EXPANSION_FACTOR,
+    ):
+        self._max_expanded_size = max_expanded_size
+        self._max_expansion_factor = max_expansion_factor
+
+    def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:
+        opcode_count = len(context.pickled)
+        limit = max(self._max_expanded_size, self._max_expansion_factor * opcode_count)
+        if _expanded_size_exceeds(context.pickled, limit):
+            yield AnalysisResult(
+                Severity.LIKELY_UNSAFE,
+                f"Memo references expand {opcode_count} opcodes to a value of more than "
+                f"{limit} objects; this pattern is indicative of an exponential expansion "
+                f"attack (Billion Laughs style) that could cause DoS",
+                "ExpandedSizeAnalysis",
+                trigger=f"expanded size: >{limit}",
+            )
 
 
 class AnalysisResults:
