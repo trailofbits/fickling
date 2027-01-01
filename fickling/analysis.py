@@ -641,6 +641,9 @@ class ExpansionAttackAnalysis(Analysis):
                         trigger=f"GET/PUT ratio: {ratio:.1f}:1",
                     )
                 )
+            # Repeated references to constants are linear in size, not an expansion
+            if findings and context.pickled.has_flat_reuse:
+                findings.clear()
         elif get_count > self._get_put_ratio_threshold:
             # GETs with no PUTs is inherently malformed/malicious
             findings.append(
