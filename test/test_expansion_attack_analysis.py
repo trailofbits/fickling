@@ -172,6 +172,22 @@ class TestExpansionAttackAnalysis(TestCase):
         self.assertTrue(any("GET/PUT ratio" in r.trigger for r in results if r.trigger))
         self.assertGreater(results[0].severity, Severity.LIKELY_SAFE)
 
+    def test_memo_nested_expansion_at_default_thresholds(self):
+        """billionLaughsAlt.pkl at full size, with the default thresholds.
+
+        10 layers that each reference the layer below 10 times expand to about 10**10
+        objects, while the GET/PUT ratio stays below 10:1. Dicts are used because the
+        decompiled AST does not share their nested values, so only the opcodes show
+        the expansion.
+        """
+        value = "lol"
+        for _ in range(10):
+            value = {str(key): value for key in range(10)}
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with self.subTest(protocol=protocol):
+                result = check_safety(Pickled.load(pickle.dumps(value, protocol)))
+                self.assertEqual(result.severity, Severity.LIKELY_UNSAFE)
+
     def test_check_safety_catches_resource_exhaustion(self):
         """Test that check_safety returns a result instead of propagating
         ResourceExhaustionError when the pickle triggers resource limits."""
