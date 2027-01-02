@@ -262,6 +262,13 @@ class TestFlatMemoReuse(TestCase):
         data = pickle.dumps({"labels": [names[i % 3] for i in range(10_000)]})
         self.assert_safe(Pickled.load(data))
 
+    # The only clearing test that reaches the SetItems path: protocols 1+ write dicts of 2-1,000
+    # keys with SETITEMS (larger dicts batch), while protocol 0 writes per key with SETITEM
+    def test_flat_labels_across_lists(self):
+        names = ["cat", "dog", "bird"]
+        data = {split: [names[i % 3] for i in range(5_000)] for split in ("train", "test")}
+        self.assert_safe(Pickled.load(pickle.dumps(data)))
+
     def test_flat_bytes(self):
         # Protocols below 3 have no bytes opcodes and encode bytes as a call
         for repeats in self.REPEATS:
