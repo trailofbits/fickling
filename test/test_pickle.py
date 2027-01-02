@@ -1,7 +1,7 @@
 import ast
 import pickle
 from ast import unparse
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import redirect_stdout
 from functools import wraps
 from pathlib import Path
@@ -14,6 +14,10 @@ from fickling import fickle as fpickle
 from fickling.analysis import Severity, check_safety
 from fickling.cli import main
 from fickling.fickle import Interpreter, Pickled, StackedPickle
+
+
+class _ListSubclass(list):
+    pass
 
 
 def get_result(pickled: Pickled):
@@ -121,6 +125,82 @@ class TestInterpreter(TestCase):
         ]
         self.assertIn("update", methods)
         self.assertLess(check_safety(pickled).severity, Severity.LIKELY_OVERTLY_MALICIOUS)
+
+    def test_deque_append_and_appends_round_trip(self):
+        cases = [
+            (deque([1]), "append"),
+            (deque([1, 2]), "extend"),
+            (deque([1, 2], maxlen=5), "extend"),
+        ]
+        for value, expected_method in cases:
+            with self.subTest(value=value, maxlen=value.maxlen):
+                pickled = Pickled.load(dumps(value, protocol=4))
+                self.assertFalse(pickled.has_interpretation_error)
+                result = get_result(pickled)
+                self.assertIsInstance(result, deque)
+                self.assertEqual(result, value)
+                self.assertEqual(result.maxlen, value.maxlen)
+
+                methods = [
+                    call.func.attr
+                    for call in pickled.properties.calls
+                    if isinstance(call.func, ast.Attribute)
+                ]
+                self.assertIn(expected_method, methods)
+                self.assertLess(check_safety(pickled).severity, Severity.LIKELY_OVERTLY_MALICIOUS)
+
+        shared = deque([1, 2])
+        pickled_shared = Pickled.load(dumps([shared, shared], protocol=4))
+        self.assertFalse(pickled_shared.has_interpretation_error)
+        first, second = get_result(pickled_shared)
+        self.assertIs(first, second)
+        self.assertEqual(first, shared)
+
+    def test_list_subclass_append_and_appends_round_trip(self):
+        for items, expected_method in (([1], "append"), ([1, 2], "extend")):
+            with self.subTest(items=items):
+                value = _ListSubclass(items)
+                pickled = Pickled.load(dumps(value, protocol=4))
+                self.assertFalse(pickled.has_interpretation_error)
+                result = get_result(pickled)
+                self.assertIsInstance(result, _ListSubclass)
+                self.assertEqual(result, value)
+
+                methods = [
+                    call.func.attr
+                    for call in pickled.properties.calls
+                    if isinstance(call.func, ast.Attribute)
+                ]
+                self.assertIn(expected_method, methods)
+
+    def test_append_and_appends_reject_missing_or_mark_target(self):
+        malformed_cases = [
+            ("append_empty_stack", [fpickle.Proto(4), fpickle.BinInt1(1), fpickle.Append()]),
+            (
+                "append_mark_target",
+                [fpickle.Proto(4), fpickle.Mark(), fpickle.BinInt1(1), fpickle.Append()],
+            ),
+            (
+                "appends_empty_stack",
+                [fpickle.Proto(4), fpickle.Mark(), fpickle.BinInt1(1), fpickle.Appends()],
+            ),
+            (
+                "appends_mark_target",
+                [
+                    fpickle.Proto(4),
+                    fpickle.Mark(),
+                    fpickle.Mark(),
+                    fpickle.BinInt1(1),
+                    fpickle.Appends(),
+                ],
+            ),
+        ]
+        for label, opcodes in malformed_cases:
+            with self.subTest(case=label):
+                pickled = Pickled([*opcodes, fpickle.Stop()])
+                _ = pickled.ast
+                self.assertTrue(pickled.has_interpretation_error)
+                self.assertGreater(check_safety(pickled).severity, Severity.LIKELY_SAFE)
 
     @correctness_test("abcdefg")
     def test_strings(self):
